@@ -36,20 +36,27 @@
 
 需要 **Python 3.11 以上**。
 
-安裝成全域指令（任選一種）：
+從 GitHub 安裝成全域指令（任選一種）：
 
 ```powershell
-uv tool install D:\Projects\TokenCost
+uv tool install git+https://github.com/jeff841117/TokenCost
 ```
 
 ```powershell
-pipx install D:\Projects\TokenCost
+pipx install git+https://github.com/jeff841117/TokenCost
 ```
 
-開發時用可編輯安裝（改了程式碼立刻生效）：
+要固定版本，在網址後面加上版本標籤（例如 `git+https://github.com/jeff841117/TokenCost@v2.1.0`）；
+也可以從 [Releases](https://github.com/jeff841117/TokenCost/releases) 下載 wheel 檔，再用 `uv tool install` 或 `pipx install` 安裝那個檔案。
+
+> PyPI 上的 `tokencost` 是另一個不相關的套件，請不要用 `pip install tokencost` 安裝。
+
+開發時先取得原始碼，再用可編輯安裝（改了程式碼立刻生效）：
 
 ```powershell
-pip install -e "D:\Projects\TokenCost[dev]"
+git clone https://github.com/jeff841117/TokenCost.git
+cd TokenCost
+pip install -e ".[dev]"
 ```
 
 裝好之後：
@@ -65,7 +72,7 @@ tokencost --version
 Codex 會把舊的 session 壓縮成 `.jsonl.zst`。TokenCost 依序找下面任一種解壓方式，有就用，**不需要特別安裝**：
 
 1. Python 3.14 以上內建的 `compression.zstd`
-2. 已經裝好的 `zstandard` 套件（`pip install "tokencost[zst]"` 會一併安裝）
+2. 已經裝好的 `zstandard` 套件（安裝時加上 `[zst]` 會一併安裝，例如 `uv tool install "tokencost[zst] @ git+https://github.com/jeff841117/TokenCost"`）
 3. 系統 PATH 上的 `zstd` 命令列工具
 
 三種都沒有時，壓縮檔會被略過，報表最後會告訴你略過了幾個。

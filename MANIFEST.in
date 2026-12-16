@@ -1,5 +1,5 @@
 # sdist 要能完整重現測試與壓測：測試會用到 examples 的範例紀錄
-include README.md ASSUMPTIONS.md BENCHMARK.md LICENSE
+include README.md README.en.md ASSUMPTIONS.md BENCHMARK.md LICENSE
 recursive-include tests *.py
 recursive-include examples *.jsonl
 recursive-include benchmarks *.py

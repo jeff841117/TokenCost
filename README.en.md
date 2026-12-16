@@ -1,0 +1,637 @@
+# TokenCost
+
+[![CI](https://github.com/jeff841117/TokenCost/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jeff841117/TokenCost/actions/workflows/ci.yml)
+
+[繁體中文](README.md) | **English**
+
+A command-line tool that turns the local logs left by AI coding tools such as Claude Code, Codex and Gemini CLI into
+"how much this would have cost at API prices". It can also **compare** what two tools spent on the same task,
+**find waste** (cache breaks, context bloat, suspected loops), and **monitor** your subscription usage window live.
+
+> **Language note:** the CLI's help text, tables and messages are currently in Traditional Chinese.
+> Commands, options, environment variables and JSON/CSV field names are in English. Sample output below is shown as the tool prints it.
+
+![HTML report preview (demo data)](docs/images/report-preview.png)
+
+## Why TokenCost
+
+When you code with AI on a subscription plan, you can't see how much each project, day or model actually uses.
+TokenCost reads the local logs directly — no network access, no files modified — and prices them with a rate table you can edit. Use it to:
+
+- **Compare the cost of AI-assisted development**: give the same task to different tools or workflows and see how many tokens, how much money, and how fast each one burns (`tokencost compare`)
+- **Find what drains your quota**: which cache breaks, which sessions carry too much context, where a tool seems stuck in a loop, and how much each one wasted (`tokencost audit`)
+- **Keep an eye on your subscription quota**: how much of the current 5-hour block is used, and when you'll run out at this pace (`tokencost watch`)
+- **Track spending and cache efficiency**: which project, month or model costs the most, your cache hit rate, and how much caching saved
+- **Decide whether to switch to the API**: price your actual subscription usage at API rates (USD or TWD)
+
+Features:
+
+- **Many log formats**: local logs from Claude Code, Codex (including `.jsonl.zst` archives) and Gemini CLI, plus API responses recorded by
+  proxies or agents (Anthropic / OpenAI / DeepSeek / Gemini) and CSV usage exports; files given with `--input` are auto-detected
+- **Complete pricing**: input, output, reasoning (thinking), 5-minute / 1-hour cache writes and cache reads are priced separately; requests over the threshold switch entirely to long-context rates
+- **Cache metrics**: cache hit rate, money saved by caching, cache savings rate
+- **Built-in rate table** for mainstream Claude, OpenAI / Codex, Gemini and DeepSeek models (with official sources and dates), overridable in layers
+- **Currencies**: USD and TWD (with a default exchange rate you can configure or override per run)
+- **Output**: terminal tables, JSON, CSV, and an **offline dark-themed HTML report** (a single file that loads nothing from the network)
+- **Fast and lean**: line-by-line streaming, parallel processes; unchanged log files reuse a parse cache (about 7× faster on the second run over real logs, see [BENCHMARK.md](BENCHMARK.md))
+- Duplicate records are merged automatically; broken lines, truncated archives, garbage bytes and huge single lines never stop the run — you get a summary of what was skipped
+  (fuzz-tested with 1,700+ randomly corrupted files)
+- Python standard library only; no required third-party packages
+
+## Installation
+
+Requires **Python 3.11 or later**.
+
+Install as a global command from GitHub (pick one):
+
+```sh
+uv tool install git+https://github.com/jeff841117/TokenCost
+```
+
+```sh
+pipx install git+https://github.com/jeff841117/TokenCost
+```
+
+To pin a version, append a tag to the URL (for example `git+https://github.com/jeff841117/TokenCost@v2.1.0`),
+or download the wheel from [Releases](https://github.com/jeff841117/TokenCost/releases) and install that file with `uv tool install` or `pipx install`.
+
+> The `tokencost` package on PyPI is an unrelated project. Do not install this tool with `pip install tokencost`.
+
+For development, get the source and do an editable install (code changes take effect immediately):
+
+```sh
+git clone https://github.com/jeff841117/TokenCost.git
+cd TokenCost
+pip install -e ".[dev]"
+```
+
+Then:
+
+```sh
+tokencost --version
+```
+
+You can also run `python -m tokencost` inside the project folder without installing. No third-party packages are needed at runtime.
+
+### Reading compressed logs (`.zst`)
+
+Codex compresses old sessions into `.jsonl.zst`. TokenCost uses the first of these that is available — **nothing extra to install** in most cases:
+
+1. `compression.zstd`, built into Python 3.14+
+2. The `zstandard` package, if installed (add the `[zst]` extra to install it, for example `uv tool install "tokencost[zst] @ git+https://github.com/jeff841117/TokenCost"`)
+3. The `zstd` command-line tool on your PATH
+
+If none is available, compressed files are skipped and the report tells you how many.
+
+## Quick start
+
+Try it on the sample logs that ship with the project (your own logs are not read):
+
+```sh
+tokencost --claude-dir examples/sample-logs/claude --codex-dir examples/sample-logs/codex
+```
+
+```text
+日期        專案   模型               請求數  長上下文    輸入   輸出  快取寫入  快取讀取  命中率  費用(USD)  快取省下
+----------  -----  -----------------  ------  --------  ------  -----  --------  --------  ------  ---------  --------
+2026-12-01  alpha  claude-opus-5-5         1         0   1,000  2,000    30,000   100,000   76.3%       0.27      0.29
+2026-12-02  alpha  claude-future-9         1         0     100    100         0         0    0.0%     未定價         —
+2026-12-02  alpha  claude-sonnet-5-5       1         1     500  1,000         0   300,000   99.8%       0.04      0.57
+2026-12-02  beta   gpt-6.2-sol             2         1  60,000  3,000         0   240,000   80.0%       0.30      0.84
+----------  -----  -----------------  ------  --------  ------  -----  --------  --------  ------  ---------  --------
+合計                                       5         2  61,600  6,100    30,000   640,000   87.5%      0.62*      1.70
+掃描 3 個檔案（Claude Code 2、Codex 1），5 次請求（已合併 3 筆重複紀錄），耗時 0.0 秒。
+費率表：(內建預設費率表)；金額以 USD 計；長上下文門檻：單次輸入（含快取讀寫）> 200,000 token（模型另有設定者除外）；日期以 UTC+08:00 切日。
+注意：以下模型在費率表找不到費率，金額沒有算進去（標「未定價」或 *）：claude-future-9（1 次）
+注意：略過 1 行無法解析的紀錄（1 個檔案，例如 examples\sample-logs\claude\projects\D--demo-alpha\session-1.jsonl（1 行））。
+```
+
+Column headers, left to right: date, project, model, requests, long-context requests, input, output, cache write, cache read,
+hit rate, cost (USD), cache savings. 合計 is the total row and 未定價 means "unpriced". The lines below the table are the scan summary
+(files scanned, requests, duplicates merged, rate table, currency, long-context threshold, time zone) and warnings
+(models with no price, unparsable lines).
+
+- **Hit rate**: cache reads ÷ all input (input + cache writes + cache reads)
+- **Cache savings**: what the cached tokens would have cost as regular input − what they actually cost (cache writes cost more than regular input, so this can be negative)
+- A `*` after a cost means some requests had no price and only the priced part is included; 未定價 ("unpriced") means none of them had a price
+- Tables and JSON/CSV go to **stdout**; the scan summary and warnings go to **stderr**, so redirecting or piping the data never mixes in warnings
+
+To report on your own logs, no options are needed:
+
+```sh
+tokencost
+```
+
+## Examples
+
+```sh
+tokencost --by model --sort cost                  # by model, most expensive first
+tokencost --by month,source --currency TWD        # monthly cost per tool, in TWD (default 1 USD = 33 TWD)
+tokencost --currency TWD --exchange-rate 32.5     # set the exchange rate
+tokencost --by project --sort cost --limit 10     # top 10 projects (the total still includes everything)
+tokencost --by session --sort cost --limit 5      # top 5 sessions
+tokencost --since 2026-12-01 --until 2026-12-31   # December only (both ends inclusive)
+tokencost --project MyApp --by date               # daily cost of one project
+tokencost --model opus --source claude            # only the Opus family in Claude Code
+
+tokencost --input ./logs                          # report on a folder (format auto-detected per file)
+tokencost --input proxy.log --adapter api         # force a format when detection fails
+tokencost formats                                 # list supported formats
+
+tokencost html                                    # writes tokencost-report.html
+tokencost html -o december.html --since 2026-12-01 --currency TWD --top 20
+
+tokencost --format json --output usage.json       # export JSON
+tokencost --format csv  --output usage.csv        # export CSV (with BOM, opens directly in Excel)
+tokencost --by date,project --csv usage.csv       # print the table and also save a CSV
+tokencost --format json -q | jq ".total"          # feed another program (-q silences warnings)
+
+tokencost compare runs/claude runs/codex          # compare two sets of logs side by side
+tokencost audit                                   # find cache breaks, context bloat and suspected loops
+tokencost watch --budget 20                       # live view of the current 5-hour block
+
+tokencost rates                                   # the merged rate table, with each model's price and source
+tokencost init-rates                              # create ~/.tokencost/rates.toml to edit prices
+```
+
+> In PowerShell, redirecting with `>` re-encodes output using the console code page, which can garble non-ASCII text; use `--output` to save files.
+
+## HTML report
+
+`tokencost html` writes a single HTML file you can open by double-clicking or send to someone:
+
+- **KPI overview**: total cost, total tokens, cache hit rate, cache savings rate (with the amount saved), date range
+- **Cost trend**: daily cost line chart (switches to monthly beyond 120 days); hover or use the left/right arrow keys to see each day
+- **Cost by model, by project (and by tool)**: bar charts of the top 10, the rest grouped as "other"
+- **Top sessions by cost**: project, main model, start time, duration, requests, tokens and hit rate
+- Every chart has a data table; dark theme; all CSS, SVG and JS are inlined, and a Content-Security-Policy blocks any external loading
+- Project paths and model names from the logs are HTML-escaped; nothing from the logs is ever executed in the report
+
+The preview above uses **demo data** produced by the benchmark generator (`benchmarks/bench.py`), not real usage. The report UI is in Traditional Chinese.
+
+## Side-by-side comparison (`compare`)
+
+Compare two sets of logs (files or folders, format auto-detected) — for example, the same benchmark task run once by each of two AI tools:
+
+```sh
+tokencost compare runs/claude runs/codex --label-a Claude --label-b Codex
+tokencost compare runs/a runs/b --format markdown -o compare.md    # Markdown table to paste into notes
+tokencost compare runs/a runs/b --format html                      # dark side-by-side HTML (default tokencost-compare.html)
+tokencost compare runs/a runs/b --format json                      # for other programs
+```
+
+```text
+Codex 比 Claude 便宜 $0.01，少 3.5%（$0.30 對 $0.32）。
+
+指標               A：Claude  B：Codex  差額（B−A）      變化
+-----------------  ---------  --------  -----------  --------
+總費用                 $0.32     $0.30       -$0.01     -3.5%
+請求數                     3         2           -1    -33.3%
+總 Token              434.7K    303.0K      -131.7K    -30.3%
+快取命中率             92.7%     80.0%     -12.7 pp         —
+因快取省下             $0.86     $0.84       -$0.02     -2.8%
+…（另有實際工作時間、每分鐘燃燒率、單筆金額 P50/P90/P99、前 10% 請求佔費用、依模型的費用、金額分佈）
+```
+
+The first line is a one-sentence verdict ("Codex is $0.01 cheaper than Claude, 3.5% less"). The columns are metric, A, B, difference (B − A)
+and change; the rows shown are total cost, requests, total tokens, cache hit rate and cache savings, followed by active time,
+burn rate per minute, per-request cost P50/P90/P99, share of cost from the top 10% of requests, cost by model and the cost distribution.
+
+Metrics:
+
+| Metric | Definition |
+|---|---|
+| Total cost difference | B − A, and (B − A) ÷ A as a percentage |
+| Cache hit rate difference | How many percentage points (pp) apart the two hit rates are |
+| Active time | All requests sorted by time and the gaps between them summed; pauses longer than `--idle-gap` (default 5 minutes) are excluded, and overlapping sessions are not double-counted |
+| Burn rate per minute | Total cost ÷ active minutes |
+| High-cost distribution | Per-request cost P50 / P90 / P99 / max, the share of total cost from the most expensive 10% of requests, and counts and costs per cost bucket |
+
+The HTML version adds a **cumulative cost burn curve** (x-axis is time since the first request; a steeper line means faster spending),
+grouped bar charts by model and by cost bucket, and each side's most expensive sessions. A is blue and B is orange; every chart has a legend and labeled values.
+
+![Comparison report preview (demo data)](docs/images/compare-preview.png)
+
+## Waste and anomaly audit (`audit`)
+
+```sh
+tokencost audit                                  # all local logs
+tokencost audit runs/codex --since 2026-12-01
+tokencost audit --context-threshold 150000 --top 20
+tokencost audit --format markdown -o audit.md
+```
+
+```text
+稽核範圍：5 次請求、2 個 session、總費用 $0.62（2026-12-01 – 2026-12-02），其中 1 次沒有費率
+
+類型                        件數  涉及請求  估算浪費  佔總費用
+--------------------------  ----  --------  --------  --------
+快取失效                       0         0     $0.00      0.0%
+Context 膨脹                   2         2     $0.16     26.6%
+疑似死循環                     0         0     $0.00      0.0%
+合計（同一次請求只算一次）                     $0.16     26.6%
+
+== Context 膨脹（共 2 件，列出估算浪費最多的 2 件）==
+期間                       專案   主要模型           Session       次數  最高輸入  涉及費用  估算浪費
+2026-12-02 10:00 ～ 10:00  beta   gpt-6.2-sol        demo             1    250.0K     $0.27     $0.15
+…
+建議：
+  • 脈絡過長時用壓縮（例如 /compact）或開新的 session，只帶需要的摘要過去。
+  …
+```
+
+(The sample logs run with `--context-threshold 200000`.) The summary table lists each finding type — cache break (快取失效),
+context bloat (Context 膨脹) and suspected loop (疑似死循環) — with the number of findings, requests involved, estimated waste and share of total cost;
+the total row counts each request only once. Details per type and suggestions (建議) follow.
+
+All three checks look at requests in time order within the same session:
+
+| Type | How it is detected | Estimated waste |
+|---|---|---|
+| **Cache break** | The previous turn had at least 20k cached tokens (`--cache-min`), but this turn's cache reads fell below half of what was expected (`--cache-drop`) while the prompt did not get shorter. The cause is reported as either "idle longer than the cache lifetime (5 minutes or 1 hour)" or "earlier content, tools or model changed" | Actual cost − cost if those tokens had hit the cache |
+| **Context bloat** | A single request's input (including cache) exceeds the threshold (`--context-threshold`, default 100k); grouped per session | Actual cost − cost with the input capped at the threshold (including any long-context surcharge) |
+| **Suspected loop** | 3 or more consecutive requests with exactly the same output token count (`--repeat`, output at least 20 tokens); or 15+ requests within 60 seconds (`--loop-window`, `--loop-requests`) averaging at most 150 output tokens (`--loop-max-output`) | The cost of every request in the run except the first |
+
+- Estimated waste is an **upper bound**: context bloat assumes everything above the threshold could have been dropped, while some context is genuinely needed
+- When several rules flag the same request, the total counts it once and never more than that request's cost
+- The default loop thresholds were calibrated on real usage logs (median gap between requests about 10 seconds, median output about 420 tokens); ordinary tool calls are dense and short,
+  so looser thresholds flag normal work as loops
+
+## Live monitoring (`watch`)
+
+```sh
+tokencost watch --budget 20                          # 5-hour block, $20 budget, refresh every 10 seconds
+tokencost watch --window 5h --budget 600 --currency TWD
+tokencost watch runs/codex --mode rolling --window 1h
+tokencost watch --budget 20 --once                   # compute once and exit (exit code 3 when over budget)
+tokencost watch --budget 20 --once --at 2026-12-13T18:00
+```
+
+```text
+TokenCost watch · 5 小時區塊（對齊訂閱額度重置） · 2026-12-02 12:00:00
+區塊：09:00 開始 → 14:00 重置（還有 2 小時）
+費用：$0.30* ／ 預算 $0.50  ███████████████░░░░░░░░░  60.8%
+請求：3 次 · Token 303.2K（輸入 60.1K · 輸出 3.1K · 快取讀取 240.0K） · 快取命中率 80.0%
+燃燒率：每分鐘 $0.0017（視窗內第一筆請求以來的平均）
+預估：照目前速度，重置時約 $0.51；13:56 會達到預算
+依模型：gpt-6.2-sol $0.30 · claude-future-9 未定價
+```
+
+Line by line: the mode (5-hour block aligned with quota resets) and current time; when the block started and resets (2 hours left);
+cost against the budget with a progress bar; requests, tokens and cache hit rate; burn rate per minute since the first request in the window;
+projection (about $0.51 at reset at this pace, budget reached at 13:56); cost by model.
+
+- **`block` mode** (default): aligned with subscription quotas that reset every 5 hours. Requests are read in time order; the first request after the current block ends starts a new block,
+  beginning at the top of that request's hour. If now falls inside a block, that block is shown; otherwise it says there is no active block
+- **`rolling` mode**: the last N hours
+- At 80% of the budget (`--warn`) a yellow warning appears; over budget shows a red ⛔. Colors are disabled when output is not a terminal or `NO_COLOR` is set
+- Each refresh re-parses only changed files (in-memory cache) and only looks at recently modified files; the cache is saved to disk on exit
+- `--once` suits schedulers and CI: compute once, exit 0 normally or 3 when over budget
+
+## Supported log formats
+
+| Name | Source | Format | Default location |
+|---|---|---|---|
+| `claude` | Claude Code | JSONL | `~/.claude/projects/**` (or `$CLAUDE_CONFIG_DIR`) |
+| `codex` | Codex | JSONL, JSONL.zst | `~/.codex/sessions/**`, `~/.codex/archived_sessions/**` (or `$CODEX_HOME`) |
+| `gemini` | Gemini CLI | JSONL, JSON | `~/.gemini/tmp/*/chats/**` |
+| `api` | API responses recorded by a proxy, gateway or your own program | JSONL, JSON | Given with `--input` |
+| `csv` | Usage exports (for example from an API console) | CSV | Given with `--input` |
+
+- **Without `--input`**, the default folders of the three local tools are read (missing ones are skipped). With `--input`, only the given files or folders are read,
+  and each file's format is detected from its first bytes; files that can't be recognized are listed in the warnings, and you can force a format with `--adapter`
+- **API response logs**: one response per line (or wrapped in a `response` / `data` / `body` / `result` field); Anthropic,
+  OpenAI (Chat Completions and Responses), DeepSeek and Gemini usage fields are recognized; the time comes from fields such as `timestamp` / `created_at` / `created`
+- **CSV**: a header row, plus columns for time, model and at least one token count; `input_tokens` means input excluding cache,
+  while `prompt_tokens` is treated as including cache (cache reads are subtracted). See [`tokencost/adapters/csv_logs.py`](tokencost/adapters/csv_logs.py) for all column aliases
+
+## Commands and options
+
+With no command, `report` is assumed, so `tokencost --by model` is the same as `tokencost report --by model`.
+
+| Command | Purpose |
+|---|---|
+| `report` (default) | Aggregate usage and print a table, JSON or CSV |
+| `html` | Write an offline HTML report |
+| `compare PATH_A PATH_B` | Compare two sets of logs side by side (table, Markdown, JSON, HTML) |
+| `audit [PATH ...]` | Find cache breaks, context bloat and suspected loops, with estimated waste |
+| `watch [PATH ...]` | Live usage and budget for the current window (5-hour block or rolling window) |
+| `rates` | Show the merged rate table (and validate it) |
+| `formats` | List supported log formats |
+| `init-rates [FILE] [--force]` | Create an editable rate table (default `~/.tokencost/rates.toml`) |
+
+### Common options
+
+`report`, `html`, `compare`, `audit` and `watch` all accept these options (`--input` and the per-tool folders exist only on `report` and `html`; the other commands take paths as positional arguments and fall back to your local logs).
+
+| Option | Default | Description |
+|---|---|---|
+| `-i`, `--input PATH` | The local tools' default folders | Read these files or folders instead (repeatable) |
+| `--adapter NAME` | `auto` | Format of `--input` files: `auto`, `claude`, `codex`, `gemini`, `api`, `csv` |
+| `--claude-dir`, `--codex-dir`, `--gemini-dir DIR` | See the table above | Local tool folders (an explicitly given folder that doesn't exist is an error; cannot be combined with `--input`) |
+| `--rates FILE` | — | Add another rate table layer (repeatable, see "Rate tables" below) |
+| `--jobs N` | Number of CPU cores (max 8) | Number of parallel parse processes |
+| `--no-cache` | — | Neither use nor update the parse cache |
+| `--since DATE`, `--until DATE` | — | Date range (inclusive), `YYYY-MM-DD`, as local dates per `--utc-offset` |
+| `--project TEXT`, `--model TEXT` | — | Only paths / model names containing this text (case-insensitive) |
+| `--source NAME` | `all` | Only one source: `claude`, `codex`, `gemini`, `api`, `csv` |
+| `--utc-offset OFFSET` | `+08:00` | Time zone used to split days: `+08:00`, `+8`, `-5`, `+05:30`, `UTC+8`, within ±14 hours |
+| `--currency CODE` | The rate table's currency (USD) | Convert amounts to this currency, for example `TWD` |
+| `--exchange-rate RATE` | The rate table's `[exchange_rates]` | 1 unit of the rate table's currency = this many units of `--currency` |
+
+### `report` options
+
+| Option | Default | Description |
+|---|---|---|
+| `--by FIELDS` | `date,project,model` | Grouping fields, comma-separated: `date`, `month`, `project`, `model`, `source`, `session` |
+| `--sort KEY` | `key` | `key` sorts by the grouping fields ascending; `cost`, `tokens`, `requests` sort descending |
+| `--limit N` | All | Show only the first N rows; the total still includes everything (applies to table, JSON and CSV) |
+| `--format FORMAT` | `table` | `table`, `json`, `csv` |
+| `-o`, `--output FILE` | Screen | Write to a file. CSV files get a BOM (for Excel); CSV printed to the screen does not |
+| `--csv FILE` | — | Keep the screen output and also save a CSV |
+| `-q`, `--quiet` | — | Don't print the scan summary and warnings |
+
+### `html` options
+
+| Option | Default | Description |
+|---|---|---|
+| `-o`, `--output FILE` | `tokencost-report.html` | Report file name |
+| `--top N` | 10 | Number of sessions in the top-sessions table |
+| `--title TEXT` | `TokenCost 用量報表` | Report title |
+| `-q`, `--quiet` | — | Don't print the scan summary and warnings |
+
+### `compare` options
+
+| Option | Default | Description |
+|---|---|---|
+| `PATH_A`, `PATH_B` | — | The two sets of logs (files or folders) |
+| `--label-a`, `--label-b TEXT` | The path's name | Names for the two sides |
+| `--format FORMAT` | `table` | `table`, `markdown`, `json`, `html` |
+| `-o`, `--output FILE` | Screen (`tokencost-compare.html` for html) | Write to a file |
+| `--title TEXT` | `TokenCost 比較報表` | HTML title |
+| `--idle-gap MINUTES` | 5 | Pauses longer than this many minutes are not counted as active time |
+| `-q`, `--quiet` | — | Don't print the scan summary and warnings |
+
+### `audit` options
+
+| Option | Default | Description |
+|---|---|---|
+| `PATH ...` | Local logs | Log files or folders |
+| `--context-threshold TOKENS` | 100,000 | Input above this counts as context bloat |
+| `--cache-min TOKENS` | 20,000 | Minimum cached tokens in the previous turn before checking for a cache break |
+| `--cache-drop RATIO` | 0.5 | Cache reads below this fraction of the expected amount count as a break |
+| `--loop-window SECONDS` | 60 | Suspected loop: within this many seconds |
+| `--loop-requests N` | 15 | Suspected loop: at least this many requests |
+| `--loop-max-output TOKENS` | 150 | Suspected loop: average output at most this many tokens counts as low output |
+| `--repeat N` | 3 | This many consecutive requests with identical output counts as a suspected loop |
+| `--format FORMAT` | `table` | `table`, `markdown`, `json` |
+| `-o`, `--output FILE` | Screen | Write to a file |
+| `--top N` | 10 | Number of findings listed per type |
+
+### `watch` options
+
+| Option | Default | Description |
+|---|---|---|
+| `PATH ...` | Local logs | Log files or folders |
+| `--window DURATION` | `5h` | Window length, for example `5h`, `90m` (hours when no unit is given; 1 minute to 30 days) |
+| `--mode MODE` | `block` | `block`: blocks aligned with quota resets; `rolling`: the last N hours |
+| `--budget AMOUNT` | — | Budget for the window (in `--currency`) |
+| `--warn RATIO` | 0.8 | Warn once this fraction of the budget is used |
+| `--interval DURATION` | `10s` | Refresh interval (at least 1 second) |
+| `--once` | — | Compute once and exit |
+| `--at DATETIME` | Now | Look at a specific moment, for example `2026-12-13T18:00` (uses `--utc-offset` when no time zone is given) |
+| `--no-color` | — | Disable colors |
+
+### Environment variables
+
+| Variable | Description |
+|---|---|
+| `TOKENCOST_RATES` | Another rate table layer (after `~/.tokencost/rates.toml`, before `--rates`) |
+| `TOKENCOST_CACHE_DIR` | Parse cache location (default: `%LOCALAPPDATA%\tokencost\Cache` on Windows, `~/Library/Caches/tokencost` on macOS, `~/.cache/tokencost` elsewhere) |
+| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Claude Code and Codex folders (the same variables the tools themselves use) |
+| `TOKENCOST_ZSTD` | Choose the decompressor: `stdlib`, `zstandard`, `cli`, or `none` to skip compressed files |
+| `TOKENCOST_DEBUG` | Set to `1` to show the full traceback on internal errors |
+| `NO_COLOR` | Any value disables colors in `watch` |
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success (no usage after filtering also counts as success) |
+| 1 | Runtime failure: no log files found, output file not writable, `init-rates` target already exists, internal error |
+| 2 | Usage or configuration error: invalid options, a broken rate table, missing exchange rate, a given path that doesn't exist |
+| 3 | `watch --once`: usage in the window has exceeded `--budget` |
+| 130 | Interrupted with Ctrl+C (`watch` exits with 0 when stopped with Ctrl+C) |
+
+## Rate tables
+
+Rate tables are TOML text files **stacked in layers**; later layers override earlier ones per model name (models a layer doesn't mention keep the earlier price):
+
+1. The built-in table ([`tokencost/data/default_rates.toml`](tokencost/data/default_rates.toml), with official sources and dates)
+2. `~/.tokencost/rates.toml` (created by `tokencost init-rates`; you can keep only the models you want to change)
+3. The file named by the `TOKENCOST_RATES` environment variable
+4. `--rates FILE` (repeatable, applied in order)
+
+A layer with `replace_defaults = true` discards every model from the layers before it. A file that is specified but can't be read is an error, never silently skipped.
+`tokencost rates` shows which layer each model's price comes from.
+
+```toml
+currency = "USD"                 # the rate table's currency
+long_context_threshold = 200000  # requests with input ABOVE this use long-context rates (equal does not count)
+
+[exchange_rates]
+TWD = 33.0                       # for --currency TWD: 1 USD = 33 TWD
+
+[models."claude-opus-5-5"]       # the model name as it appears in the logs
+input = 4                        # price per 1 million tokens
+output = 20
+cache_write_5m = 5
+cache_write_1h = 8
+cache_read = 0.20
+# no reasoning = reasoning tokens are priced as output; no long_context = no long-context surcharge
+
+[models."gemini-4-carbon"]
+input = 4.00
+output = 20.00
+cache_write = 4.00               # use this one key when 5-minute and 1-hour cache writes cost the same
+cache_read = 0.20
+
+[models."gpt-6.2-sol"]
+input = 2.00
+output = 10.00
+cache_write_5m = 2.50
+cache_write_1h = 5.00
+cache_read = 0.10
+long_context_threshold = 272000  # optional: this model's own threshold
+
+[models."gpt-6.2-sol".long_context]
+input = 4.00
+output = 15.00
+cache_write_5m = 5.00
+cache_write_1h = 10.00
+cache_read = 0.20
+```
+
+Rules:
+
+- Every model needs `input`, `output`, `cache_read` and a cache write price (`cache_write`, or both `cache_write_5m` and `cache_write_1h`); `reasoning` is optional
+- Model names may use wildcards (`* ? [ ]`); an exact name wins, then the **longest** wildcard pattern; names are case-sensitive
+- Missing or misspelled keys, negative numbers, `nan` / `inf`, text and other invalid values are rejected **before scanning starts**, naming the model and the key
+- Rate tables in different currencies can't be mixed; to switch the whole table to another currency, write `currency = "TWD"` together with `replace_defaults = true`
+- Models found in the logs but not in the rate table: tokens are still counted, the cost shows as 未定價 ("unpriced") and is left out of the total, and the model names are listed at the end
+- Built-in prices go out of date; the official pricing pages are authoritative (comments in the built-in file give each provider's source URL and caveats, such as DeepSeek peak pricing and Gemini's announced price change)
+
+## How it is calculated
+
+| | Claude Code | Codex | Gemini CLI |
+|---|---|---|---|
+| One request | `message.usage` on `assistant` lines | `last_token_usage` in `token_count` events | `tokens` on `type: "gemini"` messages |
+| Duplicates | Deduplicated across files by `message.id` + `requestId`, taking the max of each field | Events whose cumulative counts didn't change are skipped; only one copy of a session is read | Merged by message `id` (including `$patch` edits) |
+| Input | `input_tokens` | `input_tokens` − cache reads − cache writes | `input` + `tool` − `cached` |
+| Output / reasoning | `output_tokens` (reasoning included, not split out) | `output_tokens` (includes reasoning) / `reasoning_output_tokens` | `output` + `thoughts` / `thoughts` |
+| Cache writes | 5-minute and 1-hour counted separately; older logs with only a total count as 5-minute | `cache_write_input_tokens` (counted as 5-minute) | None |
+| Cache reads | `cache_read_input_tokens` | `cached_input_tokens` | `cached` |
+| Project | `cwd`; falls back to the folder name under `projects/` | `cwd` | The project folder name under `tmp/` |
+| Session | `sessionId` (falls back to the file name) | `id` from `session_meta` | `sessionId` |
+
+- **Reasoning tokens** are part of the output: the reasoning share of the output is priced at the `reasoning` rate (which defaults to the output rate)
+- **Long context**: when a request's input + cache writes + cache reads exceed the threshold, the **whole** request (output included) uses the `long_context` rates
+- **Cache savings rate**: money saved by caching ÷ what it would have cost without any caching
+- **Dates**: each request's time is converted to a local date using `--utc-offset`
+- **Bad lines**: lines that look like usage records but can't be parsed are skipped and counted; lines unrelated to usage are not checked
+- **Bad files**: unreadable files and truncated or corrupt archives: whatever can be read is counted, and the file name and reason are listed
+- **Parse cache**: each file's parse result is remembered by path + size + modification time and reused next time if unchanged (only numbers and names are stored, never log contents);
+  the whole cache is discarded when the tokencost version changes
+- Logs are only read; no log file is ever modified or deleted
+
+## Output formats
+
+**Table**: the project column shows only the folder name; when different paths share a folder name, the full path is shown instead. Long values keep their end, with the start replaced by "…".
+
+**JSON** (excerpt):
+
+```jsonc
+{
+  "tool": "tokencost", "version": "2.1.0", "generated_at": "2026-12-13T09:07:01+00:00",
+  "currency": "TWD", "rates_currency": "USD", "exchange_rate": 33.0,
+  "rates_sources": ["(內建預設費率表)"], "long_context_threshold": 200000, "utc_offset": "+08:00",
+  "filters": { "since": null, "until": null, "project": null, "model": null, "source": "all" },
+  "inputs": null,
+  "scan": {
+    "files": 3, "files_by_source": { "claude": 2, "codex": 1 }, "requests": 5, "duplicates_merged": 3,
+    "bad_lines": 1, "bad_line_files": [ ... ], "file_errors": [], "unrecognized_files": [],
+    "skipped_zst": [], "shadowed_copies": [], "elapsed_seconds": 0.005,
+    "cache": { "enabled": true, "hits": 0, "misses": 3 }
+  },
+  "group_by": ["model"],
+  "rows": [ { "model": "gpt-6.2-sol", "requests": 2, "...": "(same fields as CSV)" } ],
+  "omitted_rows": 0,
+  "total": { "requests": 5, "...": "..." },
+  "savings_rate": 0.732613,
+  "unpriced_models": { "claude-future-9": 1 },
+  "top_sessions": [ { "source": "codex", "session": "...", "project": "...", "models": { "gpt-6.2-sol": 2 },
+                      "first_at": "...", "last_at": "...", "duration_seconds": 3600.0, "cost_total": 0.304 } ]
+}
+```
+
+(`"(內建預設費率表)"` means "(built-in default rate table)".)
+
+**CSV**: one row per group, with no total row. The columns are the grouping fields followed by:
+
+`requests`, `long_context_requests`, `unpriced_requests`, `input_tokens`, `output_tokens`, `reasoning_tokens`,
+`cache_write_5m_tokens`, `cache_write_1h_tokens`, `cache_read_tokens`, `cost_input`, `cost_output`, `cost_reasoning`,
+`cost_cache_write_5m`, `cost_cache_write_1h`, `cost_cache_read`, `cost_total`, `cache_hit_rate`, `cache_savings`, `cost_without_cache`
+
+`output_tokens` includes reasoning; `cost_output` excludes it (the reasoning cost is in `cost_reasoning`). The project column is the full path in both JSON and CSV;
+costs include only priced requests — check `unpriced_requests` to see whether a row is complete.
+
+## Architecture
+
+```text
+tokencost/
+├── cli.py            command line: option parsing and validation, subcommands, output to screen or file, warnings, exit codes
+├── discovery.py      finding logs: the local tools' default folders, or files / folders given with --input
+├── adapters/         parsers (adapters), one per log format
+│   ├── base.py       common interface (sniff to detect, parse, find_logs) and sampling helpers
+│   ├── claude.py     Claude Code
+│   ├── codex.py      Codex (including duplicate-copy handling)
+│   ├── gemini.py     Gemini CLI (JSONL edit records, legacy JSON)
+│   ├── api.py        API response logs (Anthropic / OpenAI / DeepSeek / Gemini usage fields)
+│   ├── csv_logs.py   CSV usage exports (column aliases)
+│   └── __init__.py   registry, auto-detection, entry point for parallel parsing
+├── zstd.py           .zst decompression (Python 3.14 stdlib / zstandard / zstd CLI), truncation detection
+├── usage.py          normalized per-request usage (Usage) and shared parsing helpers
+├── scanner.py        parallel parsing (process pool, falls back to a single process) + cross-file dedup + cache
+├── cache.py          parse result cache (JSON, invalidated on version or file changes)
+├── rates.py          rate tables: layering, strict validation, model matching, pricing, reasoning, cache savings, exchange rates
+├── report.py         pricing, filtering, day splitting by time zone, grouping, sorting, currency conversion, cache metrics, session stats
+├── formatters.py     tables (CJK-width aware), JSON, CSV
+├── html_report.py    offline HTML report (inline CSS / SVG / JS)
+├── metrics.py        shared metrics: per-request cost, active time, burn rate, cost distribution, cumulative curves
+├── compare.py        side-by-side comparison: metrics and differences, terminal table, Markdown, JSON
+├── html_compare.py   HTML comparison report (burn curves, grouped bars)
+├── audit.py          waste and anomaly audit: cache breaks, context bloat, suspected loops, estimated waste and suggestions
+├── watch.py          live monitoring: block and rolling windows, budget and projection, refresh loop
+└── data/default_rates.toml   built-in rate table
+```
+
+Data flow:
+
+```text
+discovery ──▶ scanner ──(cache hit)─────────────┐
+ find logs      │                                ▼
+                └──(process pool)──▶ adapters ◀── zstd   dedup
+                                    detect + parse         │
+                                                           ▼
+             rates ──▶ report ──▶ formatters / html_report ──▶ cli (stdout / file; warnings to stderr)
+          rate table  aggregate    table / JSON / CSV / HTML
+                          │
+                          ├──▶ metrics ──▶ compare / html_compare   side-by-side comparison
+                          ├──▶ audit                                waste and anomalies
+                          └──▶ watch                                live monitoring
+```
+
+Design principles:
+
+- **Parsing and pricing are separate**: parsers produce only normalized token counts and UTC times (`Usage`); time zones, filters, prices and currencies are applied at aggregation time
+- **A new format is one adapter**: implement `sniff` (decide from the start of a file whether it is your format) and `parse` (streaming), then add it to the registry
+- **Large files stay fast**: lines are read as bytes and filtered by byte matching before any JSON parsing; files are parsed in parallel, largest first;
+  unchanged files come from the cache
+- **Errors don't stop the run**: problems with a single line or file are recorded and reported at the end; only configuration errors (options, rate tables, exchange rates) stop before scanning
+- **Defenses against dirty data**: at most 64 MB is read per line (longer lines are split and counted as bad, so a huge file without newlines is never read into memory at once); numeric overflow, deeply nested JSON and implausible token counts (over 10 billion) only count as bad lines; whole-file JSON formats are capped at 256 MB; anything unexpected ends up as an error for that file only
+- **Every command shares the same filtering and pricing**: `report`, `html`, `compare`, `audit` and `watch` use the same `iter_filtered` and `RateTable`, so the numbers always agree
+
+## Development
+
+```sh
+pip install -e ".[dev]"          # pytest, ruff, mypy, build
+
+python -m pytest                 # unit and integration tests (warnings are errors)
+python -m ruff check .           # lint
+python -m ruff format --check .  # formatting
+mypy                             # type checking (strict)
+python benchmarks/bench.py       # stress test (200k lines of simulated logs, deleted afterwards), see BENCHMARK.md
+python -m build                  # build sdist and wheel (should produce no warnings)
+```
+
+The tests cover every parser, fuzzing (150 random corruptions for each of 5 formats plus random garbage files, making sure dirty data never stops the program),
+truncated archives and huge single lines, cross-time-zone timestamps, rates and caching, the comparison and audit algorithms, the monitoring loop (tested with a fake clock and sleep, so it never hangs),
+and integration tests and invalid input for every command.
+
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs lint, type checks and tests on Ubuntu, Windows and macOS with Python 3.11–3.14,
+plus the zstandard decompressor tests, a 100k-line stress test (peak memory must stay under 200 MB), and packaging (build the sdist and wheel, check for warnings, install the wheel and run commands).
+
+`ASSUMPTIONS.md` (design decisions) and `BENCHMARK.md` (performance) are written in Traditional Chinese.
+
+## Known limitations
+
+- Only token costs are calculated; fast mode, Batch, `inference_geo`, Gemini's hourly cache storage fees and the like are not included
+- No time-of-day pricing (DeepSeek's off-peak discount) or date-effective prices (such as Gemini's announced 2027 price change): the built-in table uses one price per model, so adjust it yourself
+- Codex and Gemini logs don't distinguish cache write lifetimes, so all cache writes are priced at the 5-minute rate
+- Gemini CLI logs only contain a hashed project folder name, not the full path
+- `audit`'s estimated waste is an upper bound; loops can only be inferred from token counts without seeing the actual content, so some will be missed or misjudged
+- `watch`'s block mode looks back at most 24 hours (or 4 windows) to work out how blocks chain together; with continuous use beyond that, block boundaries may differ from the official ones. The official reset rules may also change
+
+## License
+
+[MIT](LICENSE). Design decisions and trade-offs are in [ASSUMPTIONS.md](ASSUMPTIONS.md); performance numbers are in [BENCHMARK.md](BENCHMARK.md) (both in Traditional Chinese).

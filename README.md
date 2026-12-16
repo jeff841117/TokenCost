@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/jeff841117/TokenCost/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jeff841117/TokenCost/actions/workflows/ci.yml)
 
+**繁體中文** | [English](README.en.md)
+
 把 Claude Code、Codex、Gemini CLI 等 AI 開發工具留下的執行紀錄，換算成「如果改用 API 付費，要花多少錢」的命令列工具；
 也能**並排比較**兩個工具跑同一個任務的花費、**找出浪費**（快取失效、Context 膨脹、疑似死循環），以及**即時監控**訂閱額度視窗。
 

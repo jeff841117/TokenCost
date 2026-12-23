@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -18,11 +19,12 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ..usage import PARSE_ERRORS, FileResult, loads_line
-from ..zstd import ZstdError, open_lines
+from ..zstd import ZstdError, open_blocks, read_whole
 
 SNIFF_BYTES = 256 * 1024
 SNIFF_LINES = 40
-# 整份讀進來解析的 JSON 檔（Gemini 舊格式、API 回應陣列）最大多少：超過就回報錯誤，不冒險吃光記憶體
+# 整份讀進來解析的 JSON 檔（Gemini 舊格式、API 回應陣列）最大多少，壓縮檔看解壓後的大小：
+# 超過就回報錯誤，不冒險吃光記憶體
 MAX_WHOLE_JSON_BYTES = 256 * 1024 * 1024
 
 
@@ -64,10 +66,10 @@ def _read_head(path: str) -> tuple[bytes, bool]:
     size = 0
     complete = True
     try:
-        with open_lines(path) as lines:
-            for line in lines:
-                parts.append(line)
-                size += len(line)
+        with open_blocks(path) as blocks:
+            for block in blocks:
+                parts.append(block)
+                size += len(block)
                 if size >= SNIFF_BYTES:
                     complete = False
                     break
@@ -101,10 +103,14 @@ def read_sample(path: str) -> Sample:
     return sample
 
 
-def check_whole_file_size(path: str) -> None:
-    """要整份讀進記憶體的檔案先檢查大小；太大時丟出 OSError（記為該檔案的錯誤）。"""
+def load_whole_json(path: str) -> Any:
+    """整份讀進記憶體再解析的 JSON 檔（``.zst`` 會自動解壓）。
+
+    檔案本身或解壓後超過 :data:`MAX_WHOLE_JSON_BYTES` 時丟出 OSError（記為該檔案的錯誤）。
+    """
     if file_size(path) > MAX_WHOLE_JSON_BYTES:
         raise OSError(f"檔案超過 {MAX_WHOLE_JSON_BYTES // 2**20} MB，不整份解析")
+    return json.loads(read_whole(path, MAX_WHOLE_JSON_BYTES).decode("utf-8-sig"))
 
 
 def walk(root: Path, suffixes: tuple[str, ...]) -> list[str]:

@@ -208,6 +208,9 @@ class TestBundled:
         ("model", "prices"),
         [
             # 官方公開牌價（2026-11）：輸入、輸出、快取寫入 5m、1h、快取讀取
+            ("claude-opus-5-6", (4, 20, 5, 8, 0.20)),
+            ("claude-sonnet-5-6", (2, 10, 2.5, 4, 0.10)),
+            ("claude-opus-4-5-20251101", (5, 25, 6.25, 10, 0.50)),
             ("claude-opus-5-5", (4, 20, 5, 8, 0.20)),
             ("claude-fable-5-2", (8, 40, 10, 16, 0.20)),
             ("claude-sonnet-5-5", (2, 10, 2.5, 4, 0.10)),
@@ -226,6 +229,39 @@ class TestBundled:
         for model in ("claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-opus-4-6"):
             assert found(rt, model).long_context is None, model
         assert found(rt, "claude-haiku-5-5").long_context is not None
+
+    @pytest.mark.parametrize(
+        ("model", "threshold", "base_input", "long_input"),
+        [("claude-haiku-5-5", 100_000, 0.10, 0.50), ("gpt-6.2-sol", 272_000, 2.0, 4.0)],
+    )
+    def test_official_threshold_boundary(
+        self, model: str, threshold: int, base_input: float, long_input: float
+    ) -> None:
+        rt = RateTable.bundled()
+        at, over = rt.cost(model, threshold, 0, 0, 0, 0), rt.cost(model, threshold + 1, 0, 0, 0, 0)
+        assert at is not None
+        assert over is not None
+        assert at[0] == pytest.approx(threshold * base_input / 1e6)  # 剛好等於門檻不加價
+        assert over[0] == pytest.approx((threshold + 1) * long_input / 1e6)
+        assert (rt.is_long(model, threshold), rt.is_long(model, threshold + 1)) == (False, True)
+
+    @pytest.mark.parametrize(
+        ("model", "inp", "expected"),
+        [
+            ("claude-haiku-5-5", 150_000, 0.0775),  # 超過 10 萬：150,000 × 0.50 ＋ 1,000 × 2.50（每百萬）
+            ("gpt-6.2-sol", 250_000, 0.51),  # 未超過 27.2 萬：250,000 × 2 ＋ 1,000 × 10
+        ],
+    )
+    def test_cost_between_official_and_global_threshold(self, model: str, inp: int, expected: float) -> None:
+        cost = RateTable.bundled().cost(model, inp, 1_000, 0, 0, 0)
+        assert cost is not None
+        assert sum(cost) == pytest.approx(expected)
+
+    def test_every_gpt_model_with_long_rates_uses_openai_threshold(self) -> None:
+        rt = RateTable.bundled()
+        premium = [m for m in rt.models if m.pattern.startswith("gpt-") and m.long_context is not None]
+        assert premium
+        assert {m.pattern: rt.threshold_for(m) for m in premium} == {m.pattern: 272_000 for m in premium}
 
     def test_bundled_text_is_valid_toml_with_comments(self) -> None:
         text = bundled_rates_text()

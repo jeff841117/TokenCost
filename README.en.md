@@ -97,9 +97,9 @@ tokencost --claude-dir examples/sample-logs/claude --codex-dir examples/sample-l
 2026-12-01  alpha  claude-opus-5-5         1         0   1,000  2,000    30,000   100,000   76.3%       0.27      0.29
 2026-12-02  alpha  claude-future-9         1         0     100    100         0         0    0.0%     未定價         —
 2026-12-02  alpha  claude-sonnet-5-5       1         1     500  1,000         0   300,000   99.8%       0.04      0.57
-2026-12-02  beta   gpt-6.2-sol             2         1  60,000  3,000         0   240,000   80.0%       0.30      0.84
+2026-12-02  beta   gpt-6.2-sol             2         0  60,000  3,000         0   240,000   80.0%       0.17      0.46
 ----------  -----  -----------------  ------  --------  ------  -----  --------  --------  ------  ---------  --------
-合計                                       5         2  61,600  6,100    30,000   640,000   87.5%      0.62*      1.70
+合計                                       5         1  61,600  6,100    30,000   640,000   87.5%      0.49*      1.32
 掃描 3 個檔案（Claude Code 2、Codex 1），5 次請求（已合併 3 筆重複紀錄），耗時 0.0 秒。
 費率表：(內建預設費率表)；金額以 USD 計；長上下文門檻：單次輸入（含快取讀寫）> 200,000 token（模型另有設定者除外）；日期以 UTC+08:00 切日。
 注意：以下模型在費率表找不到費率，金額沒有算進去（標「未定價」或 *）：claude-future-9（1 次）
@@ -181,19 +181,19 @@ tokencost compare runs/a runs/b --format json                      # for other p
 ```
 
 ```text
-Codex 比 Claude 便宜 $0.01，少 3.5%（$0.30 對 $0.32）。
+Codex 比 Claude 便宜 $0.14，少 44.8%（$0.17 對 $0.32）。
 
 指標               A：Claude  B：Codex  差額（B−A）      變化
 -----------------  ---------  --------  -----------  --------
-總費用                 $0.32     $0.30       -$0.01     -3.5%
+總費用                 $0.32     $0.17       -$0.14    -44.8%
 請求數                     3         2           -1    -33.3%
 總 Token              434.7K    303.0K      -131.7K    -30.3%
 快取命中率             92.7%     80.0%     -12.7 pp         —
-因快取省下             $0.86     $0.84       -$0.02     -2.8%
+因快取省下             $0.86     $0.46       -$0.40    -47.0%
 …（另有實際工作時間、每分鐘燃燒率、單筆金額 P50/P90/P99、前 10% 請求佔費用、依模型的費用、金額分佈）
 ```
 
-The first line is a one-sentence verdict ("Codex is $0.01 cheaper than Claude, 3.5% less"). The columns are metric, A, B, difference (B − A)
+The first line is a one-sentence verdict ("Codex is $0.14 cheaper than Claude, 44.8% less"). The columns are metric, A, B, difference (B − A)
 and change; the rows shown are total cost, requests, total tokens, cache hit rate and cache savings, followed by active time,
 burn rate per minute, per-request cost P50/P90/P99, share of cost from the top 10% of requests, cost by model and the cost distribution.
 
@@ -222,18 +222,18 @@ tokencost audit --format markdown -o audit.md
 ```
 
 ```text
-稽核範圍：5 次請求、2 個 session、總費用 $0.62（2026-12-01 – 2026-12-02），其中 1 次沒有費率
+稽核範圍：5 次請求、2 個 session、總費用 $0.49（2026-12-01 – 2026-12-02），其中 1 次沒有費率
 
 類型                        件數  涉及請求  估算浪費  佔總費用
 --------------------------  ----  --------  --------  --------
 快取失效                       0         0     $0.00      0.0%
-Context 膨脹                   2         2     $0.16     26.6%
+Context 膨脹                   2         2     $0.03      7.0%
 疑似死循環                     0         0     $0.00      0.0%
-合計（同一次請求只算一次）                     $0.16     26.6%
+合計（同一次請求只算一次）                     $0.03      7.0%
 
 == Context 膨脹（共 2 件，列出估算浪費最多的 2 件）==
 期間                       專案   主要模型           Session       次數  最高輸入  涉及費用  估算浪費
-2026-12-02 10:00 ～ 10:00  beta   gpt-6.2-sol        demo             1    250.0K     $0.27     $0.15
+2026-12-02 10:00 ～ 10:00  beta   gpt-6.2-sol        demo             1    250.0K     $0.14     $0.02
 …
 建議：
   • 脈絡過長時用壓縮（例如 /compact）或開新的 session，只帶需要的摘要過去。
@@ -270,11 +270,11 @@ tokencost watch --budget 20 --once --at 2026-12-13T18:00
 ```text
 TokenCost watch · 5 小時區塊（對齊訂閱額度重置） · 2026-12-02 12:00:00
 區塊：09:00 開始 → 14:00 重置（還有 2 小時）
-費用：$0.30* ／ 預算 $0.50  ███████████████░░░░░░░░░  60.8%
+費用：$0.17* ／ 預算 $0.50  ████████░░░░░░░░░░░░░░░░  34.8%
 請求：3 次 · Token 303.2K（輸入 60.1K · 輸出 3.1K · 快取讀取 240.0K） · 快取命中率 80.0%
-燃燒率：每分鐘 $0.0017（視窗內第一筆請求以來的平均）
-預估：照目前速度，重置時約 $0.51；13:56 會達到預算
-依模型：gpt-6.2-sol $0.30 · claude-future-9 未定價
+燃燒率：每分鐘 $0.0010（視窗內第一筆請求以來的平均）
+預估：照目前速度，重置時約 $0.29；重置前不會達到預算
+依模型：gpt-6.2-sol $0.17 · claude-future-9 未定價
 ```
 
 Line by line: the mode (5-hour block aligned with quota resets) and current time; when the block started and resets (2 hours left);
@@ -495,7 +495,8 @@ Rules:
 | Session | `sessionId` (falls back to the file name) | `id` from `session_meta` | `sessionId` |
 
 - **Reasoning tokens** are part of the output: the reasoning share of the output is priced at the `reasoning` rate (which defaults to the output rate)
-- **Long context**: when a request's input + cache writes + cache reads exceed the threshold, the **whole** request (output included) uses the `long_context` rates
+- **Long context**: when a request's input + cache writes + cache reads exceed the threshold, the **whole** request (output included) uses the `long_context` rates;
+  the built-in table follows the official thresholds: 100,000 for Claude Haiku 5.5, 272,000 for OpenAI gpt models, and the 200,000 default for the rest
 - **Cache savings rate**: money saved by caching ÷ what it would have cost without any caching
 - **Dates**: each request's time is converted to a local date using `--utc-offset`
 - **Bad lines**: lines that look like usage records but can't be parsed are skipped and counted; lines unrelated to usage are not checked
@@ -527,10 +528,10 @@ Rules:
   "rows": [ { "model": "gpt-6.2-sol", "requests": 2, "...": "(same fields as CSV)" } ],
   "omitted_rows": 0,
   "total": { "requests": 5, "...": "..." },
-  "savings_rate": 0.732613,
+  "savings_rate": 0.729086,
   "unpriced_models": { "claude-future-9": 1 },
   "top_sessions": [ { "source": "codex", "session": "...", "project": "...", "models": { "gpt-6.2-sol": 2 },
-                      "first_at": "...", "last_at": "...", "duration_seconds": 3600.0, "cost_total": 0.304 } ]
+                      "first_at": "...", "last_at": "...", "duration_seconds": 3600.0, "cost_total": 0.174 } ]
 }
 ```
 
@@ -598,7 +599,7 @@ Design principles:
 - **Large files stay fast**: lines are read as bytes and filtered by byte matching before any JSON parsing; files are parsed in parallel, largest first;
   unchanged files come from the cache
 - **Errors don't stop the run**: problems with a single line or file are recorded and reported at the end; only configuration errors (options, rate tables, exchange rates) stop before scanning
-- **Defenses against dirty data**: at most 64 MB is read per line (longer lines are split and counted as bad, so a huge file without newlines is never read into memory at once); numeric overflow, deeply nested JSON and implausible token counts (over 10 billion) only count as bad lines; whole-file JSON formats are capped at 256 MB; anything unexpected ends up as an error for that file only
+- **Defenses against dirty data**: at most 64 MB is read per line (longer lines are split and counted as bad, so a huge file without newlines is never read into memory at once); numeric overflow, deeply nested JSON and implausible token counts (over 10 billion) only count as bad lines; whole-file JSON formats are capped at 256 MB (measured after decompression); anything unexpected ends up as an error for that file only
 - **Every command shares the same filtering and pricing**: `report`, `html`, `compare`, `audit` and `watch` use the same `iter_filtered` and `RateTable`, so the numbers always agree
 
 ## Development

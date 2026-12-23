@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
+import json
+import random
+import tracemalloc
 from pathlib import Path
 
 import pytest
 
-from tests.conftest import Writer, available_backends, codex_tc, codex_turn, compress_bytes
+from tests.conftest import (
+    Writer,
+    available_backends,
+    codex_tc,
+    codex_turn,
+    compress_bytes,
+    gemini_message,
+    gemini_meta,
+)
 from tokencost import zstd as zstd_mod
-from tokencost.adapters import get
+from tokencost.adapters import AUTO, get, parse_job
+from tokencost.adapters import base as base_mod
 
 parse_codex_file = get("codex").parse
 
@@ -33,6 +45,19 @@ def make_codex_log(write: Writer) -> Path:
         ],
         tail=b'{"type":"event_msg","payload":{"type":"token_count","info":{"last_tok',
     )
+
+
+def make_whole_json(write: Writer, adapter: str, count: int = 50) -> Path:
+    """整份才能解析的 .json（單獨一行）：API 回應陣列或 Gemini CLI 舊格式。"""
+    doc: object
+    if adapter == "api":
+        doc = [
+            {"id": f"r{i}", "created": 1764633600 + i, "model": "m", "usage": {"prompt_tokens": 10}}
+            for i in range(count)
+        ]
+    else:
+        doc = {**json.loads(gemini_meta()), "messages": [gemini_message(mid=f"m{i}") for i in range(count)]}
+    return write(f"{adapter}.json", [json.dumps(doc)])
 
 
 def zst_copy(plain: Path, suffix: str = ".zst", frames: int = 1) -> Path:
@@ -158,3 +183,57 @@ class TestEachBackend:
         got = parse_codex_file(str(empty))
         assert got.records == []
         assert got.error
+
+    @pytest.mark.parametrize("adapter", ["api", "gemini"])
+    def test_whole_json_matches_plain_file_even_when_longer_than_the_line_limit(
+        self, backend: str, adapter: str, write: Writer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(zstd_mod, "MAX_LINE_BYTES", 1_000)  # 單行上限只管逐行讀的格式，整份讀的不受影響
+        plain = make_whole_json(write, adapter)
+        packed = zst_copy(plain)
+        use_backend(monkeypatch, backend)
+        want, got = get(adapter).parse(str(plain)), get(adapter).parse(str(packed))
+        assert (want.error, got.error) == (None, None)
+        assert got.records == want.records
+        assert len(got.records) == 50
+        detected = parse_job((AUTO, str(packed)))  # 自動偵測也要認得出單行很長的檔案
+        assert (detected.source, detected.records) == (adapter, want.records)
+
+    @pytest.mark.parametrize("adapter", ["api", "gemini"])
+    def test_whole_json_limit_applies_to_decompressed_size(
+        self, backend: str, adapter: str, write: Writer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        plain = make_whole_json(write, adapter)
+        packed = zst_copy(plain)
+        size = plain.stat().st_size
+        assert packed.stat().st_size < size - 1  # 只看壓縮後的大小擋不下來
+        use_backend(monkeypatch, backend)
+        monkeypatch.setattr(base_mod, "MAX_WHOLE_JSON_BYTES", size)  # 剛好等於上限照樣解析
+        assert get(adapter).parse(str(packed)).error is None
+        monkeypatch.setattr(base_mod, "MAX_WHOLE_JSON_BYTES", size - 1)
+        got = get(adapter).parse(str(packed))
+        assert got.error
+        assert "解壓後超過" in got.error
+        assert got.records == []
+
+    def test_whole_json_stops_decompressing_at_the_limit(
+        self, backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 解開後 32 MB、壓縮後約 16 MB；上限設 20 MB 時，讀到上限就要停，不能先全部解開再檢查
+        blob = random.Random(1).randbytes(16 * 2**20).hex().encode("ascii")
+        packed_bytes = compress_bytes(b'[{"usage": "' + blob + b'"}]')
+        if packed_bytes is None:
+            pytest.skip("沒有任何可以壓縮 zstd 的方式")
+        packed = tmp_path / "big.json.zst"
+        packed.write_bytes(packed_bytes)
+        use_backend(monkeypatch, backend)
+        monkeypatch.setattr(base_mod, "MAX_WHOLE_JSON_BYTES", 20 * 2**20)  # 比壓縮檔大、比解開後小
+        tracemalloc.start()
+        try:
+            got = get("api").parse(str(packed))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert got.error
+        assert "解壓後超過 20 MB" in got.error
+        assert peak < 30 * 2**20

@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Iterable
 from pathlib import Path
@@ -36,7 +35,7 @@ from ..usage import (
     token_count,
 )
 from ..zstd import OVERSIZED, open_lines
-from .base import Adapter, FoundLogs, Sample, check_whole_file_size, guard, stem, walk
+from .base import Adapter, FoundLogs, Sample, guard, load_whole_json, stem, walk
 
 MODEL_TYPES = frozenset(("gemini", "model"))
 EDIT_KEYS = ("$set", "$patch", "$rewindTo")
@@ -141,9 +140,7 @@ class GeminiCliAdapter(Adapter):
 
         try:
             if path.lower().removesuffix(".zst").endswith(".json"):
-                check_whole_file_size(path)
-                with open_lines(path) as lines:
-                    doc = json.loads(b"".join(lines).decode("utf-8-sig"))
+                doc = load_whole_json(path)
                 if not isinstance(doc, dict):
                     raise ValueError("Gemini CLI 的 .json 紀錄應該是一個物件")
                 meta = doc

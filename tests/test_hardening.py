@@ -230,6 +230,17 @@ class TestNastyValues:
         assert len(r.records) == 2
         assert r.bad_lines == 1
 
+    def test_deeply_nested_api_line_does_not_lose_the_rest_of_the_file(self, write: Writer) -> None:
+        good = [
+            json.dumps({"id": f"r{i}", "created": 1764633600 + i, "model": "m", "usage": {"prompt_tokens": 10}})
+            for i in range(20)
+        ]
+        deep = '{"usage": ' + "[" * 200_000 + "]" * 200_000 + "}"
+        r = get("api").parse(str(write("x.jsonl", [*good[:10], deep, *good[10:]])))
+        check_result(r)
+        assert r.error is None
+        assert (len(r.records), r.bad_lines) == (20, 1)
+
     def test_nul_bytes_and_crlf(self, write: Writer) -> None:
         r = get("claude").parse(
             str(write("x.jsonl", [claude_line() + "\r", "\x00\x00\x00", claude_line(mid="m2", rid="r2") + "\r"]))

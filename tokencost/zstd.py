@@ -19,18 +19,23 @@ import importlib
 import os
 import shutil
 import subprocess
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import IO, Any
 
 BACKEND_ENV = "TOKENCOST_ZSTD"
 BACKENDS = ("stdlib", "zstandard", "cli")
 _CHUNK = 1 << 20
+# zstandard 會把吃進去的壓縮資料一次全部解開：按區塊讀時每次只餵一點，壓縮率很高的檔案才不會一口氣解出幾百 MB
+_ZSTANDARD_STEP = 4096
 # 單行最長多少位元組。超過時丟掉那一行、改成產生 OVERSIZED，解析器把它計為壞行：
 # 一個沒有換行的巨大檔案（例如誤放的二進位檔）才不會一次讀進記憶體。
 MAX_LINE_BYTES = 64 * 1024 * 1024
 OVERSIZED = b"\x00tokencost:oversized-line\x00"
+
+
+Reader = Callable[[Any], Iterator[bytes]]  # 檔案物件 → 一段一段的內容（逐行或固定大小）
 
 
 class ZstdError(Exception):
@@ -118,7 +123,12 @@ def bounded_lines(stream: Any, limit: int | None = None) -> Iterator[bytes]:
     return iter(functools.partial(stream.readline, MAX_LINE_BYTES if limit is None else limit), b"")
 
 
-def _zstandard_chunks(fh: IO[bytes]) -> Iterator[bytes]:
+def _blocks(stream: Any) -> Iterator[bytes]:
+    """從檔案物件一次讀一塊，不管換行。"""
+    return iter(functools.partial(stream.read, _CHUNK), b"")
+
+
+def _zstandard_chunks(fh: IO[bytes], step: int = _CHUNK) -> Iterator[bytes]:
     """用 zstandard 逐段解壓，支援多個 frame，並偵測截斷。
 
     zstandard 的 stream_reader 遇到截斷檔不會報錯，所以這裡自己檢查最後一個 frame 有沒有正常結束。
@@ -129,7 +139,7 @@ def _zstandard_chunks(fh: IO[bytes]) -> Iterator[bytes]:
     pending = False  # 目前的 frame 已經吃進資料、但還沒結束
     seen_input = False
     while True:
-        chunk = fh.read(_CHUNK)
+        chunk = fh.read(step)
         if not chunk:
             break
         seen_input = True
@@ -154,8 +164,8 @@ def _zstandard_chunks(fh: IO[bytes]) -> Iterator[bytes]:
 
 
 @contextmanager
-def _cli_lines(exe: str, path: str) -> Iterator[Iterable[bytes]]:
-    """用 zstd 命令列解壓，從 stdout 逐行讀；讀完再檢查結束代碼。"""
+def _cli_parts(exe: str, path: str, read: Reader) -> Iterator[Iterable[bytes]]:
+    """用 zstd 命令列解壓，從 stdout 邊解邊讀；讀完再檢查結束代碼。"""
     proc = subprocess.Popen(
         [exe, "-dcq", "--", path],
         stdin=subprocess.DEVNULL,
@@ -169,7 +179,7 @@ def _cli_lines(exe: str, path: str) -> Iterator[Iterable[bytes]]:
         raise ZstdError("無法啟動 zstd")
     finished = False
     try:
-        yield bounded_lines(stdout)
+        yield read(stdout)
         finished = True
     finally:
         if not finished:
@@ -183,30 +193,56 @@ def _cli_lines(exe: str, path: str) -> Iterator[Iterable[bytes]]:
         raise ZstdError(f"壓縮檔壞掉或不完整：{detail}")
 
 
-@contextmanager
-def open_lines(path: str) -> Iterator[Iterable[bytes]]:
+def open_lines(path: str) -> AbstractContextManager[Iterable[bytes]]:
     """開啟紀錄檔並逐行讀取（位元組）。``.zst`` 會自動解壓。
 
     檔案讀不到時丟出 OSError；壓縮檔有問題時丟出 :class:`ZstdError`
     （可能在讀到一半時才丟出）。
     """
+    return _open_parts(path, by_line=True)
+
+
+def open_blocks(path: str) -> AbstractContextManager[Iterable[bytes]]:
+    """和 :func:`open_lines` 一樣，但按區塊讀、不管換行，所以單行再長也不會被略過。"""
+    return _open_parts(path, by_line=False)
+
+
+def read_whole(path: str, limit: int) -> bytes:
+    """整份讀進記憶體（``.zst`` 會自動解壓），解壓後累計超過 limit 位元組就停止並丟出 OSError。
+
+    邊讀邊算，不是全部解開才檢查：壓縮檔本身很小，解開後仍可能大到吃光記憶體。
+    """
+    parts: list[bytes] = []
+    size = 0
+    with open_blocks(path) as blocks:
+        for block in blocks:
+            size += len(block)
+            if size > limit:
+                raise OSError(f"檔案解壓後超過 {limit // 2**20} MB，不整份解析")
+            parts.append(block)
+    return b"".join(parts)
+
+
+@contextmanager
+def _open_parts(path: str, by_line: bool) -> Iterator[Iterable[bytes]]:
+    read: Reader = bounded_lines if by_line else _blocks
     if not path.endswith(".zst"):
         with open(path, "rb", buffering=_CHUNK) as fh:
-            yield bounded_lines(fh)
+            yield read(fh)
         return
     backend = detect_backend()
     if backend is None:
         raise ZstdError("沒有可用的 zstd 解壓方式")
     if backend.name == "cli" and backend.exe:
-        with _cli_lines(backend.exe, path) as lines:
-            yield lines
+        with _cli_parts(backend.exe, path, read) as parts:
+            yield parts
     elif backend.name == "zstandard":
         with open(path, "rb") as raw:
-            yield split_lines(_zstandard_chunks(raw))
+            yield split_lines(_zstandard_chunks(raw)) if by_line else _zstandard_chunks(raw, _ZSTANDARD_STEP)
     else:
         zstd: Any = importlib.import_module("compression.zstd")
         try:
             with zstd.open(path, "rb") as fh:
-                yield bounded_lines(fh)
+                yield read(fh)
         except (EOFError, zstd.ZstdError) as e:
             raise ZstdError(f"壓縮檔壞掉或不完整：{e}") from e

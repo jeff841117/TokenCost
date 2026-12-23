@@ -25,7 +25,6 @@ Gemini                 ``usageMetadata.promptTokenCount``（含快取）、``cac
 
 from __future__ import annotations
 
-import json
 import os
 from typing import Any
 
@@ -41,7 +40,7 @@ from ..usage import (
     token_count,
 )
 from ..zstd import OVERSIZED, open_lines
-from .base import Adapter, Sample, check_whole_file_size, guard, stem
+from .base import Adapter, Sample, guard, load_whole_json, stem
 
 WRAPPER_KEYS = ("response", "data", "body", "result")
 TIME_KEYS = ("timestamp", "created_at", "time", "date", "created")
@@ -214,10 +213,7 @@ class ApiLogAdapter(Adapter):
 
         try:
             if path.lower().removesuffix(".zst").endswith(".json"):
-                check_whole_file_size(path)
-                with open_lines(path) as lines:
-                    doc = json.loads(b"".join(lines).decode("utf-8-sig"))
-                for item in json_items(doc):
+                for item in json_items(load_whole_json(path)):
                     add(item)
             else:
                 with open_lines(path) as lines:
@@ -229,7 +225,7 @@ class ApiLogAdapter(Adapter):
                             continue
                         try:
                             obj = loads_line(line)
-                        except ValueError:
+                        except PARSE_ERRORS:
                             res.bad_lines += 1
                             continue
                         add(obj)

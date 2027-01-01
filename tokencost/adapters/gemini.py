@@ -81,6 +81,23 @@ def gemini_usage(msg: dict[str, Any], project: str, session: str) -> Usage | Non
     return Usage(key, "gemini", ts, text(project), text(model), text(session), inp, out, thoughts, 0, 0, cached)
 
 
+def _has_counts(value: object) -> bool:
+    return isinstance(value, dict) and bool(value.keys() & {"input", "output"})
+
+
+def _misplaced_usage(msg: dict[str, Any]) -> bool:
+    """有用量、但不在讀得到的地方：格式變了。
+
+    還沒收到用量就先記下的工具呼叫本來就沒有 ``tokens`` 欄位，還沒跑完或被中斷的回覆是 null，都不算。
+    """
+    tokens = msg.get("tokens")
+    if msg.get("type") not in MODEL_TYPES:
+        return _has_counts(tokens)
+    if isinstance(tokens, dict):
+        return not _has_counts(tokens)
+    return "tokens" not in msg and any(map(_has_counts, msg.values()))
+
+
 def _as_list(value: object) -> list[Any]:
     return value if isinstance(value, list) else []
 
@@ -104,12 +121,13 @@ class GeminiCliAdapter(Adapter):
     home_name = ".gemini"
 
     def find_logs(self, home: Path, can_read_zst: bool) -> FoundLogs:
-        files = [
+        found = FoundLogs()
+        found.files = [
             p
-            for p in walk(home / "tmp", (".jsonl", ".json"))
+            for p in walk(home / "tmp", (".jsonl", ".json"), found.unreadable)
             if f"{os.sep}chats{os.sep}" in p and ".unreadable-" not in os.path.basename(p)
         ]
-        return FoundLogs(files=files)
+        return found
 
     def sniff(self, sample: Sample) -> int:
         if sample.kind == "json":
@@ -124,6 +142,11 @@ class GeminiCliAdapter(Adapter):
             elif (r.get("type") in MODEL_TYPES and "tokens" in r) or any(k in r for k in EDIT_KEYS):
                 score += 1
         return score
+
+    def lacks_usage(self, sample: Sample) -> bool:
+        doc = sample.document() if sample.kind == "json" else None
+        messages = _as_list(doc.get("messages")) if isinstance(doc, dict) else sample.records
+        return any(isinstance(msg, dict) and _misplaced_usage(msg) for msg in messages)
 
     def parse(self, path: str) -> FileResult:
         res = FileResult(path, self.name)
@@ -141,6 +164,8 @@ class GeminiCliAdapter(Adapter):
         try:
             if path.lower().removesuffix(".zst").endswith(".json"):
                 doc = load_whole_json(path)
+                if doc is None:  # 空檔案：剛建立，還沒有內容
+                    return res
                 if not isinstance(doc, dict):
                     raise ValueError("Gemini CLI 的 .json 紀錄應該是一個物件")
                 meta = doc

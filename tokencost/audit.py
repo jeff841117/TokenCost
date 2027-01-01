@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
@@ -26,12 +27,13 @@ from itertools import pairwise
 from typing import Any
 
 from .compare import md_table
-from .formatters import basename, compact, display_width, duration, money, truncate_left
+from .formatters import basename, compact, display_width, duration, money, printable, truncate_left, unknown_tiers_list
 from .metrics import request_cost
 from .rates import RateTable
 from .report import Filters, iter_filtered
-from .usage import Usage
+from .usage import STANDARD, Usage
 
+OPENAI_MODEL = re.compile(r"(?:(?:openrouter/)?openai/|azure/)?(?:gpt|chatgpt|codex|o\d)")
 CACHE_BREAK, CONTEXT_BLOAT, LOOP = "cache_break", "context_bloat", "loop"
 KINDS = (CACHE_BREAK, CONTEXT_BLOAT, LOOP)
 KIND_LABELS = {CACHE_BREAK: "快取失效", CONTEXT_BLOAT: "Context 膨脹", LOOP: "疑似死循環"}
@@ -93,6 +95,8 @@ class AuditResult:
     sessions: int = 0
     cost_total: float = 0.0
     unpriced_requests: int = 0
+    unpriced_models: dict[str, int] = field(default_factory=dict)
+    unknown_tiers: dict[tuple[str, str], int] = field(default_factory=dict)
     first_ts: float | None = None
     last_ts: float | None = None
     findings: list[Finding] = field(default_factory=list)
@@ -158,7 +162,9 @@ class _Pricer:
 
 def _cache_breaks(items: list[Usage], cfg: AuditConfig, pricer: _Pricer) -> list[tuple[int, Finding]]:
     found = []
-    for i, (prev, cur) in enumerate(pairwise(items), start=1):
+    # 顧問模型、自動壓縮這類附帶用量和主要的回應同時發生、沒有命中快取，拿來和前一回合比會誤報
+    turns = [(i, u) for i, u in enumerate(items) if not u.is_extra]
+    for (_, prev), (i, cur) in pairwise(turns):
         expected = prev.cache_read + prev.cache_write_5m + prev.cache_write_1h
         if expected < cfg.cache_min_tokens or cur.cache_read > expected * cfg.cache_drop_ratio:
             continue
@@ -168,7 +174,9 @@ def _cache_breaks(items: list[Usage], cfg: AuditConfig, pricer: _Pricer) -> list
         if recovered <= 0:
             continue
         gap = cur.ts - prev.ts
-        ttl = 3600 if prev.cache_write_1h > 0 else 300
+        # OpenAI 的快取約保留 30 分鐘或 12 小時；Claude 是 5 分鐘或 1 小時
+        openai = prev.source == "codex" or OPENAI_MODEL.match(prev.model) is not None
+        ttl = (43200 if openai else 3600) if prev.cache_write_1h > 0 else (1800 if openai else 300)
         if gap > ttl:
             reason = f"閒置 {duration(gap)}，超過快取有效時間 {duration(ttl)}"
         else:
@@ -324,8 +332,12 @@ def audit(
         cost = pricer.cost(u)
         if cost is None:
             result.unpriced_requests += 1
+            result.unpriced_models[u.model] = result.unpriced_models.get(u.model, 0) + 1
         else:
             result.cost_total += cost
+            if u.tier != STANDARD:
+                for part in rates.unknown_tiers(u.model, u.tier, u.ts):
+                    result.unknown_tiers[u.model, part] = result.unknown_tiers.get((u.model, part), 0) + 1
         result.first_ts = u.ts if result.first_ts is None else min(result.first_ts, u.ts)
         result.last_ts = u.ts if result.last_ts is None else max(result.last_ts, u.ts)
     result.sessions = len(sessions)
@@ -422,6 +434,7 @@ def _grid(header: list[str], rows: list[list[str]], right: set[int]) -> list[str
     widths = [max(display_width(r[i]) for r in [header, *rows]) for i in range(len(header))]
 
     def fmt(r: list[str]) -> str:
+        r = [printable(c) for c in r]
         cells = [
             " " * (w - display_width(c)) + c if i in right else c + " " * (w - display_width(c))
             for i, (c, w) in enumerate(zip(r, widths, strict=True))
@@ -523,6 +536,8 @@ def audit_dict(result: AuditResult, meta: dict[str, Any], offset: timedelta) -> 
             "sessions": result.sessions,
             "cost_total": round(result.cost_total, 6),
             "unpriced_requests": result.unpriced_requests,
+            "unpriced_models": dict(sorted(result.unpriced_models.items())),
+            "unknown_tiers": unknown_tiers_list(result.unknown_tiers),
         },
         "summary": [
             {"kind": k, "label": KIND_LABELS[k], "findings": n, "requests": r, "waste": round(w, 6)}

@@ -122,9 +122,11 @@ def check_result(r: FileResult) -> None:
     assert r.bad_lines >= 0
     for u in r.records:
         assert isinstance(u, Usage)
-        for value in u[6:]:
+        for value in u[6:12]:
             assert isinstance(value, int)
             assert 0 <= value <= MAX_TOKENS
+        assert isinstance(u.tier, str)
+        assert u.tier
         assert u.reasoning <= u.output
         assert isinstance(u.ts, float)
         assert math.isfinite(u.ts)
@@ -212,7 +214,7 @@ class TestNastyValues:
             }
         )
         rec = get("claude").parse(str(write("x.jsonl", [line]))).records[0]
-        assert rec[6:] == (0, 3, 0, 0, 0, 0)
+        assert rec[6:12] == (0, 3, 0, 0, 0, 0)
 
     def test_token_bounds(self) -> None:
         assert token_count(MAX_TOKENS) == MAX_TOKENS

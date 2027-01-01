@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .formatters import CURRENCY_SYMBOLS, compact, display_width, duration, format_percent, money
+from .formatters import CURRENCY_SYMBOLS, compact, display_width, duration, format_percent, money, printable
 from .metrics import Summary
 from .report import Totals
 
@@ -40,9 +40,18 @@ class MetricRow:
         return (self.b - self.a) / abs(self.a)
 
 
+ROUNDING_NOISE = 1e-9  # 小於這個數字的金額與比例是浮點數相加的誤差，不是真的有值
+
+
+def _clean(kind: str, value: float | None) -> float | None:
+    """把浮點誤差歸零：一加一減剩下的 -7e-19 元當成分母，變化百分比會變成二十位數。"""
+    noise = kind in (MONEY, RATIO) and value is not None and abs(value) < ROUNDING_NOISE
+    return 0.0 if noise else value
+
+
 def metric_rows(a: Summary, b: Summary) -> list[MetricRow]:
     def both(label: str, key: str, kind: str, get: Any) -> MetricRow:
-        return MetricRow(key, label, kind, get(a), get(b))
+        return MetricRow(key, label, kind, _clean(kind, get(a)), _clean(kind, get(b)))
 
     def t(s: Summary) -> Totals:
         return s.totals
@@ -136,6 +145,7 @@ def _grid(header: list[str], rows: list[list[str]], left: set[int]) -> list[str]
     widths = [max(display_width(r[i]) for r in [header, *rows]) for i in range(len(header))]
 
     def fmt(r: list[str]) -> str:
+        r = [printable(c) for c in r]
         cells = [
             c + " " * (w - display_width(c)) if i in left else " " * (w - display_width(c)) + c
             for i, (c, w) in enumerate(zip(r, widths, strict=True))
@@ -199,7 +209,7 @@ def render_compare_table(a: Summary, b: Summary, currency: str) -> str:
 
 
 def _md_escape(s: str) -> str:
-    return s.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+    return printable(s.replace("\n", " ")).replace("\\", "\\\\").replace("|", "\\|")
 
 
 def md_table(header: list[str], rows: list[list[str]], right: set[int]) -> list[str]:
@@ -260,7 +270,7 @@ def render_compare_markdown(a: Summary, b: Summary, currency: str, note: str = "
 
 
 def summary_dict(s: Summary) -> dict[str, Any]:
-    from .formatters import totals_dict
+    from .formatters import totals_dict, unknown_tiers_list
 
     d = s.distribution
     return {
@@ -285,6 +295,7 @@ def summary_dict(s: Summary) -> dict[str, Any]:
         "by_model": [{"model": m, **totals_dict(t)} for m, t in s.by_model],
         "top_sessions": [{"session": sid, "project": p, **totals_dict(t)} for sid, p, t in s.top_sessions],
         "unpriced_models": dict(sorted(s.unpriced_models.items())),
+        "unknown_tiers": unknown_tiers_list(s.unknown_tiers),
     }
 
 

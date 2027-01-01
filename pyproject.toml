@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tokencost"
-version = "2.1.0"
+version = "2.2.0"
 description = "把 Claude Code、Codex、Gemini CLI 等 AI 工具的執行紀錄換算成 API 計價費用，並提供比較、稽核與即時監控的命令列工具"
 readme = "README.md"
 license = "MIT"
@@ -37,7 +37,8 @@ Issues = "https://github.com/jeff841117/TokenCost/issues"
 [project.optional-dependencies]
 # 讀 Codex 壓縮紀錄（.jsonl.zst）。Python 3.14 以上或系統有 zstd 指令時不需要。
 zst = ["zstandard>=0.20"]
-dev = ["pytest>=7.4", "ruff>=0.5", "mypy>=1.10", "build>=1.0"]
+# jsonschema：驗證 JSON 輸出符合正式定義的測試；psutil：壓測量整個行程樹的記憶體
+dev = ["pytest>=7.4", "ruff>=0.5", "mypy>=1.10", "build>=1.0", "jsonschema>=4.18", "psutil>=5.9"]
 
 [project.scripts]
 tokencost = "tokencost.cli:main"
@@ -56,7 +57,8 @@ tokencost = ["py.typed"]
 testpaths = ["tests"]
 # -p no:anyio：本專案不用 anyio；有些環境全域裝了舊版 anyio，它的 pytest 外掛在新版 pytest 會發出
 # 棄用警告，而這裡把所有警告都當成錯誤，所以停用這個用不到的外掛。
-addopts = "-ra --strict-markers --strict-config -p no:anyio"
+# -p no:asyncio：同樣的原因，全域裝了 pytest-asyncio 時，整套測試會在開始前就中止。
+addopts = "-ra --strict-markers --strict-config -p no:anyio -p no:asyncio"
 filterwarnings = ["error"]
 
 [tool.ruff]

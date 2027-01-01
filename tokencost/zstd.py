@@ -10,6 +10,12 @@
 
 三種方式都要做到同一件事：檔案被截斷或壞掉時丟出 :class:`ZstdError`，
 但在那之前已經讀到的行照樣交給呼叫端（解析器會把讀到的部分算進去）。
+
+壓縮檔不可信任：幾 KB 的檔案可以解開成幾 TB。這裡保證
+
+- 一次最多解出 1 MB 左右，記憶體用量和檔案內容無關
+- 單一檔案解壓後超過 :data:`MAX_DECOMPRESSED_BYTES` 就停止並回報
+- ``zstd`` 命令列卡住超過 :data:`CLI_STALL_SECONDS` 沒有任何輸出時中止它
 """
 
 from __future__ import annotations
@@ -19,27 +25,38 @@ import importlib
 import os
 import shutil
 import subprocess
-from collections.abc import Callable, Iterable, Iterator
+import tempfile
+import threading
+import time
+from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import IO, Any
 
 BACKEND_ENV = "TOKENCOST_ZSTD"
 BACKENDS = ("stdlib", "zstandard", "cli")
+# uv 與 pipx 把 tokencost 裝在獨立的環境裡，在外面執行 pip install zstandard 沒有用
+HOW_TO_ENABLE = (
+    "安裝 zstd 命令列工具，或改用 Python 3.14 以上，或把 zstandard 裝進 tokencost 的環境——"
+    'uv：uv tool install --force "tokencost[zst] @ git+https://github.com/jeff841117/TokenCost"；'
+    "pipx：pipx inject tokencost zstandard；用 pip 安裝的：pip install zstandard"
+)
 _CHUNK = 1 << 20
-# zstandard 會把吃進去的壓縮資料一次全部解開：按區塊讀時每次只餵一點，壓縮率很高的檔案才不會一口氣解出幾百 MB
-_ZSTANDARD_STEP = 4096
+# 單一壓縮檔解開後最多讀多少。實際的紀錄檔最大也只有幾百 MB；超過這個數字多半是壞檔或惡意檔案
+MAX_DECOMPRESSED_BYTES = 8 * 1024**3
+CLI_STALL_SECONDS = 60.0
 # 單行最長多少位元組。超過時丟掉那一行、改成產生 OVERSIZED，解析器把它計為壞行：
 # 一個沒有換行的巨大檔案（例如誤放的二進位檔）才不會一次讀進記憶體。
 MAX_LINE_BYTES = 64 * 1024 * 1024
 OVERSIZED = b"\x00tokencost:oversized-line\x00"
 
 
-Reader = Callable[[Any], Iterator[bytes]]  # 檔案物件 → 一段一段的內容（逐行或固定大小）
-
-
 class ZstdError(Exception):
     """壓縮檔讀不到、被截斷或壞掉。訊息會直接顯示給使用者。"""
+
+
+def is_zst(path: str) -> bool:
+    return path.lower().endswith(".zst")
 
 
 @dataclass(frozen=True)
@@ -88,29 +105,36 @@ def reset_backend_cache() -> None:
 def split_lines(chunks: Iterable[bytes], limit: int | None = None) -> Iterator[bytes]:
     """把任意切開的位元組區塊重新組成一行一行（保留換行字元）。
 
-    單行超過 limit 時丟掉那一行，改成產生 :data:`OVERSIZED`。
+    單行超過 limit 時丟掉那一行，改成產生 :data:`OVERSIZED`。還沒讀到換行的內容最多留 limit 位元組。
     """
     limit = MAX_LINE_BYTES if limit is None else limit
-    tail = b""
+    pending: list[bytes] = []  # 還沒讀到換行的片段；用清單接，長行才不會每讀一塊就整段重新複製
+    size = 0
     skipping = False  # 正在丟棄一行過長的內容，直到下一個換行
     for chunk in chunks:
-        parts = (tail + chunk).split(b"\n")
-        tail = parts.pop()
-        for part in parts:
-            if skipping:
-                skipping = False
-                yield OVERSIZED
-            elif len(part) >= limit:
+        head, newline, rest = chunk.partition(b"\n")
+        if not skipping:
+            pending.append(head)
+            size += len(head)
+        if newline:
+            if skipping or size >= limit:
                 yield OVERSIZED
             else:
-                yield part + b"\n"
-        if len(tail) >= limit:
-            tail = b""
+                pending.append(newline)
+                yield b"".join(pending)
+            skipping = False
+            parts = rest.split(b"\n")
+            tail = parts.pop()
+            for part in parts:
+                yield part + b"\n" if len(part) < limit else OVERSIZED
+            pending, size = [tail], len(tail)
+        if size >= limit:
+            pending, size = [], 0
             skipping = True
     if skipping:
         yield OVERSIZED
-    elif tail:
-        yield tail if len(tail) < limit else OVERSIZED
+    elif size:
+        yield b"".join(pending)
 
 
 def bounded_lines(stream: Any, limit: int | None = None) -> Iterator[bytes]:
@@ -128,69 +152,149 @@ def _blocks(stream: Any) -> Iterator[bytes]:
     return iter(functools.partial(stream.read, _CHUNK), b"")
 
 
-def _zstandard_chunks(fh: IO[bytes], step: int = _CHUNK) -> Iterator[bytes]:
-    """用 zstandard 逐段解壓，支援多個 frame，並偵測截斷。
+def _limited(chunks: Iterable[bytes]) -> Iterator[bytes]:
+    """累計解壓後的大小，超過上限就停止。"""
+    total = 0
+    for chunk in chunks:
+        total += len(chunk)
+        if total > MAX_DECOMPRESSED_BYTES:
+            raise ZstdError(f"解壓後超過 {MAX_DECOMPRESSED_BYTES / 1024**3:g} GB，後面的內容沒有讀")
+        yield chunk
 
-    zstandard 的 stream_reader 遇到截斷檔不會報錯，所以這裡自己檢查最後一個 frame 有沒有正常結束。
+
+_MAGIC = b"\x28\xb5\x2f\xfd"
+_SKIPPABLE = range(0x184D2A50, 0x184D2A60)
+_RLE_BLOCK = 1
+
+
+def _exactly(fh: IO[bytes], size: int) -> bytes:
+    data = fh.read(size)
+    if len(data) < size:
+        raise ZstdError("壓縮檔不完整（被截斷）")
+    return data
+
+
+def _frame_header(fh: IO[bytes]) -> tuple[bytes, bool]:
+    """magic 後面的 frame header 原始位元組，以及結尾有沒有 checksum（RFC 8878 3.1.1.1）。"""
+    descriptor = _exactly(fh, 1)
+    flags = descriptor[0]
+    single_segment = bool(flags & 0x20)
+    size = 0 if single_segment else 1  # window descriptor
+    size += (0, 1, 2, 4)[flags & 0x03]  # dictionary id
+    size += (1 if single_segment else 0, 2, 4, 8)[flags >> 6]  # frame content size
+    return descriptor + _exactly(fh, size), bool(flags & 0x04)
+
+
+def _zstandard_chunks(fh: IO[bytes]) -> Iterator[bytes]:
+    """用 zstandard 逐個區塊解壓，支援多個 frame，並偵測截斷。
+
+    zstandard 的 decompressobj 會把餵進去的資料一次全部解開，沒有輸出上限；stream_reader 有上限，
+    但遇到截斷的檔案不會報錯。所以這裡自己讀出區塊邊界、一次只餵一個區塊：格式規定單一區塊
+    解開後最多 128 KB，記憶體用量因此和壓縮率無關。
     """
     zstandard: Any = importlib.import_module("zstandard")
     dctx = zstandard.ZstdDecompressor()
-    dobj = dctx.decompressobj()
-    pending = False  # 目前的 frame 已經吃進資料、但還沒結束
-    seen_input = False
+    frames = 0
     while True:
-        chunk = fh.read(step)
-        if not chunk:
+        magic = fh.read(4)
+        if not magic:
             break
-        seen_input = True
-        while chunk:
-            try:
-                out = dobj.decompress(chunk)
-            except zstandard.ZstdError as e:
-                raise ZstdError(f"壓縮檔壞掉：{e}") from e
-            pending = True
-            if out:
-                yield out
-            if dobj.eof:
-                chunk = dobj.unused_data
-                dobj = dctx.decompressobj()
-                pending = False
-            else:
-                chunk = b""
-    if not seen_input:
+        if len(magic) < 4:
+            raise ZstdError("壓縮檔不完整（被截斷）")
+        if int.from_bytes(magic, "little") in _SKIPPABLE:  # 規格允許的附加資訊，解壓時略過
+            remaining = int.from_bytes(_exactly(fh, 4), "little")
+            while remaining:
+                remaining -= len(_exactly(fh, min(remaining, _CHUNK)))
+            frames += 1
+            continue
+        if magic != _MAGIC:
+            raise ZstdError("壓縮檔壞掉：不是 zstd 格式")
+        header, checksum = _frame_header(fh)
+        dobj = dctx.decompressobj()
+        try:
+            yield dobj.decompress(magic + header)
+            last = False
+            while not last:
+                raw = _exactly(fh, 3)
+                block = int.from_bytes(raw, "little")
+                last = bool(block & 1)
+                size = 1 if (block >> 1) & 3 == _RLE_BLOCK else block >> 3
+                yield dobj.decompress(raw + _exactly(fh, size))
+            if checksum:
+                yield dobj.decompress(_exactly(fh, 4))
+        except zstandard.ZstdError as e:
+            raise ZstdError(f"壓縮檔壞掉：{e}") from e
+        frames += 1
+    if not frames:
         raise ZstdError("壓縮檔是空的")
-    if pending:
-        raise ZstdError("壓縮檔不完整（被截斷）")
 
 
 @contextmanager
-def _cli_parts(exe: str, path: str, read: Reader) -> Iterator[Iterable[bytes]]:
-    """用 zstd 命令列解壓，從 stdout 邊解邊讀；讀完再檢查結束代碼。"""
-    proc = subprocess.Popen(
-        [exe, "-dcq", "--", path],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=_CHUNK,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    stdout, stderr = proc.stdout, proc.stderr
-    if stdout is None or stderr is None:  # pragma: no cover - Popen 有給 PIPE 就不會發生
-        raise ZstdError("無法啟動 zstd")
-    finished = False
+def _cli_chunks(exe: str, path: str) -> Iterator[Iterable[bytes]]:
+    """用 zstd 命令列解壓，從 stdout 邊解邊讀；讀完再檢查結束代碼。
+
+    錯誤訊息寫到暫存檔而不是管線：沒有人讀的管線寫滿時 zstd 會停下來等，兩邊就互相卡住。
+    """
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(
+            [exe, "-dcq", "--", path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+            bufsize=0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        stdout = proc.stdout
+        if stdout is None:  # pragma: no cover - Popen 有給 PIPE 就不會發生
+            raise ZstdError("無法啟動 zstd")
+        waiting_since: list[float | None] = [None]  # 正在等 zstd 輸出時的開始時間；解析器在忙時是 None
+        done = threading.Event()
+        stalled = threading.Event()
+
+        def watchdog() -> None:
+            while not done.wait(min(CLI_STALL_SECONDS / 4, 5.0)):
+                since = waiting_since[0]
+                if since is not None and time.monotonic() - since > CLI_STALL_SECONDS:
+                    stalled.set()
+                    proc.kill()
+                    return
+
+        def chunks() -> Iterator[bytes]:
+            while True:
+                waiting_since[0] = time.monotonic()
+                chunk = stdout.read(_CHUNK)
+                waiting_since[0] = None
+                if not chunk:
+                    return
+                yield chunk
+
+        threading.Thread(target=watchdog, daemon=True, name="tokencost-zstd-watchdog").start()
+        finished = False
+        try:
+            yield chunks()
+            finished = True
+        finally:
+            done.set()
+            if not finished:
+                proc.kill()
+            stdout.close()
+            code = proc.wait()
+        if stalled.is_set():
+            raise ZstdError(f"zstd 超過 {CLI_STALL_SECONDS:g} 秒沒有任何輸出，已中止")
+        if code != 0:
+            errors.seek(0)
+            lines = errors.read(64 * 1024).decode("utf-8", "replace").strip().splitlines()
+            raise ZstdError(f"壓縮檔壞掉或不完整：{lines[-1] if lines else f'結束代碼 {code}'}")
+
+
+@contextmanager
+def _stdlib_chunks(path: str) -> Iterator[Iterable[bytes]]:
+    zstd: Any = importlib.import_module("compression.zstd")
     try:
-        yield read(stdout)
-        finished = True
-    finally:
-        if not finished:
-            proc.kill()
-        stdout.close()
-        err = stderr.read().decode("utf-8", "replace").strip()
-        stderr.close()
-        code = proc.wait()
-    if code != 0:
-        detail = err.splitlines()[-1] if err else f"結束代碼 {code}"
-        raise ZstdError(f"壓縮檔壞掉或不完整：{detail}")
+        with zstd.open(path, "rb") as fh:
+            yield _blocks(fh)
+    except (EOFError, zstd.ZstdError) as e:
+        raise ZstdError(f"壓縮檔壞掉或不完整：{e}") from e
 
 
 def open_lines(path: str) -> AbstractContextManager[Iterable[bytes]]:
@@ -224,25 +328,27 @@ def read_whole(path: str, limit: int) -> bytes:
 
 
 @contextmanager
-def _open_parts(path: str, by_line: bool) -> Iterator[Iterable[bytes]]:
-    read: Reader = bounded_lines if by_line else _blocks
-    if not path.endswith(".zst"):
-        with open(path, "rb", buffering=_CHUNK) as fh:
-            yield read(fh)
-        return
+def _zst_chunks(path: str) -> Iterator[Iterable[bytes]]:
     backend = detect_backend()
     if backend is None:
         raise ZstdError("沒有可用的 zstd 解壓方式")
     if backend.name == "cli" and backend.exe:
-        with _cli_parts(backend.exe, path, read) as parts:
-            yield parts
+        with _cli_chunks(backend.exe, path) as chunks:
+            yield chunks
     elif backend.name == "zstandard":
-        with open(path, "rb") as raw:
-            yield split_lines(_zstandard_chunks(raw)) if by_line else _zstandard_chunks(raw, _ZSTANDARD_STEP)
+        with open(path, "rb", buffering=_CHUNK) as raw:
+            yield _zstandard_chunks(raw)
     else:
-        zstd: Any = importlib.import_module("compression.zstd")
-        try:
-            with zstd.open(path, "rb") as fh:
-                yield read(fh)
-        except (EOFError, zstd.ZstdError) as e:
-            raise ZstdError(f"壓縮檔壞掉或不完整：{e}") from e
+        with _stdlib_chunks(path) as chunks:
+            yield chunks
+
+
+@contextmanager
+def _open_parts(path: str, by_line: bool) -> Iterator[Iterable[bytes]]:
+    if not is_zst(path):
+        with open(path, "rb", buffering=_CHUNK) as fh:
+            yield bounded_lines(fh) if by_line else _blocks(fh)
+        return
+    with _zst_chunks(path) as chunks:
+        limited = _limited(chunks)
+        yield split_lines(limited) if by_line else limited

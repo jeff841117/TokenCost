@@ -8,9 +8,9 @@ from datetime import date, timedelta
 from typing import cast
 
 from .rates import Priced, RateTable
-from .usage import Usage
+from .usage import STANDARD, Usage
 
-DIMENSIONS = ("date", "month", "project", "model", "source", "session")
+DIMENSIONS = ("date", "month", "project", "model", "source", "session", "tier")
 DEFAULT_GROUP_BY = ("date", "project", "model")
 SORT_KEYS = ("key", "cost", "tokens", "requests")
 TOKEN_FIELDS = ("input", "output", "reasoning", "cache_write_5m", "cache_write_1h", "cache_read")
@@ -31,6 +31,7 @@ _FIELD_INDEX = {
     "model": Usage._fields.index("model"),
     "source": Usage._fields.index("source"),
     "session": Usage._fields.index("session"),
+    "tier": Usage._fields.index("tier"),
 }
 
 
@@ -166,6 +167,8 @@ class Report:
     total: Totals = field(default_factory=Totals)
     omitted_rows: int = 0  # 被 --limit 截掉的列數（總計仍包含它們）
     unpriced_models: dict[str, int] = field(default_factory=dict)
+    # (模型, 方案) → 請求數：費率表沒有寫這個方案的倍率，以牌價計
+    unknown_tiers: dict[tuple[str, str], int] = field(default_factory=dict)
     sessions: list[SessionStats] = field(default_factory=list)  # 依金額由高到低
     first_ts: float | None = None
     last_ts: float | None = None
@@ -254,12 +257,15 @@ def build_report(
         if row is None:
             row = groups[key] = Totals()
         priced, is_long = price(
-            u.model, u.input, u.output, u.reasoning, u.cache_write_5m, u.cache_write_1h, u.cache_read
+            u.model, u.input, u.output, u.reasoning, u.cache_write_5m, u.cache_write_1h, u.cache_read, u.ts, u.tier
         )
         row.add(u, priced, is_long)
         total.add(u, priced, is_long)
         if priced is None:
             unpriced[u.model] = unpriced.get(u.model, 0) + 1
+        elif u.tier != STANDARD:
+            for part in rates.unknown_tiers(u.model, u.tier, u.ts):
+                report.unknown_tiers[u.model, part] = report.unknown_tiers.get((u.model, part), 0) + 1
 
         skey = (u.source, u.session)
         stats = sessions.get(skey)

@@ -18,6 +18,19 @@
 #   long_context    選填。長上下文費率：寫 "same" 或不寫表示不加價；
 #                   要加價時另寫一個 [models."模型".long_context] 區段，欄位規則同上
 #   long_context_threshold  選填。這個模型自己的長上下文門檻；沒寫就用最上層的門檻
+#   service_tiers   選填。其他計價方案相對於牌價的倍率，例如 { batch = 0.5, fast = 2 }。
+#                   有的價格倍率不同時逐項寫：batch = { default = 0.5, cache_read = 1 }。
+#                   紀錄裡同時適用兩種方案（例如 fast 加上指定美國區）時，兩個倍率都會乘上去。
+#                   紀錄用到、但這裡沒寫倍率的方案：以牌價計，並在報表最後提醒
+#   price_changes   選填。之後的調價，每次調價寫一段：
+#                     [[models."模型".price_changes]]
+#                     effective_from = 2027-01-01
+#                     input = …（其他欄位同上，要整組寫齊；門檻與 service_tiers 沒寫時沿用原本的）
+#
+# 調價：每筆用量依自己的時間選價，早於 effective_from 用前一段，剛好等於就用新價。
+# effective_from 不加引號。只寫日期是那一天的 00:00；沒寫時區時以 UTC 為準
+# （台灣時間早上 8 點），要指定時區就寫 2027-01-01T00:00:00-08:00。
+# 和 --utc-offset 無關：那只決定報表怎麼切日，不影響價格。
 #
 # 長上下文：單次請求的輸入（input + 快取寫入 + 快取讀取）「超過」門檻時，
 # 這一整筆請求（含 output）都改用 long_context 費率。剛好等於門檻不算超過。
@@ -28,6 +41,10 @@
 # ============================================================
 
 currency = "USD"
+
+# 這份價格是哪一天查的。超過 90 天時報表會提醒重新核對。
+# 舊價收錄了 2026 年 7 月以後的調價（各家的公告，加上當時的官方價格頁）；更早的用量以收錄的最早價格計算。
+prices_checked = 2027-01-01
 
 # 沒有自己寫門檻的模型用這個預設值（20 萬）。官方門檻因模型而異，有長上下文加價的模型
 # 都照官方：Claude Haiku 5.5 是 10 萬、OpenAI gpt 模型是 27.2 萬，寫在各自的區段；
@@ -41,11 +58,14 @@ long_context_threshold = 200000
 TWD = 33.0
 
 # ---------- Claude（Anthropic 官方公開牌價）----------
-# 來源：https://platform.claude.com/docs/en/about-claude/pricing （查價日期 2026-12-23）
+# 來源：https://platform.claude.com/docs/en/about-claude/pricing （查價日期 2027-01-01）
 # 快取寫入 5 分鐘 = 輸入 × 1.25、1 小時 = 輸入 × 2；快取讀取依模型不同。
 # 推理（extended thinking）以輸出價計。
 # 官方說明：Claude 4.6 以後的模型（Haiku 5.5 除外）整個 1M 上下文都是標準價，沒有長上下文加價。
-# 沒有列入的官方加價：fast mode、Batch、inference_geo 等。
+# 計價方案（service_tiers）：Batch 半價；fast mode 兩倍（Opus 4.7、4.6 是 6 倍）；
+# 指定美國區（inference_geo = "us"）× 1.1，只適用 Claude 4.6 以後的模型。
+# Priority Tier 是預先承諾用量，不影響牌價，所以倍率是 1。
+# 沒有列入的官方收費：網頁搜尋（每 1,000 次 10 美元）等工具費。
 
 [models."claude-fable-5-2"]
 input = 8
@@ -53,6 +73,7 @@ output = 40
 cache_write_5m = 10
 cache_write_1h = 16
 cache_read = 0.20
+service_tiers = { batch = 0.5, fast = 2, us = 1.1, priority = 1 }
 
 [models."claude-mythos-5-2"]
 input = 8
@@ -60,6 +81,7 @@ output = 40
 cache_write_5m = 10
 cache_write_1h = 16
 cache_read = 0.20
+service_tiers = { batch = 0.5, fast = 2, us = 1.1, priority = 1 }
 
 [models."claude-fable-5-1"]
 input = 10
@@ -67,6 +89,7 @@ output = 50
 cache_write_5m = 12.50
 cache_write_1h = 20
 cache_read = 0.25
+service_tiers = { batch = 0.5, us = 1.1, priority = 1 }
 
 [models."claude-mythos-5-1"]
 input = 10
@@ -74,6 +97,7 @@ output = 50
 cache_write_5m = 12.50
 cache_write_1h = 20
 cache_read = 0.25
+service_tiers = { batch = 0.5, us = 1.1, priority = 1 }
 
 [models."claude-fable-5"]
 input = 10
@@ -81,6 +105,7 @@ output = 50
 cache_write_5m = 12.50
 cache_write_1h = 20
 cache_read = 1.00
+service_tiers = { batch = 0.5, us = 1.1, priority = 1 }
 
 [models."claude-mythos-5"]
 input = 10
@@ -88,6 +113,7 @@ output = 50
 cache_write_5m = 12.50
 cache_write_1h = 20
 cache_read = 1.00
+service_tiers = { batch = 0.5, us = 1.1, priority = 1 }
 
 [models."claude-opus-5-6"]
 input = 4
@@ -95,6 +121,7 @@ output = 20
 cache_write_5m = 5
 cache_write_1h = 8
 cache_read = 0.20
+service_tiers = { batch = 0.5, fast = 2, us = 1.1, priority = 1 }
 
 [models."claude-opus-5-5"]
 input = 4
@@ -102,6 +129,7 @@ output = 20
 cache_write_5m = 5
 cache_write_1h = 8
 cache_read = 0.20
+service_tiers = { batch = 0.5, fast = 2, us = 1.1, priority = 1 }
 
 [models."claude-opus-5"]
 input = 5
@@ -109,20 +137,25 @@ output = 25
 cache_write_5m = 6.25
 cache_write_1h = 10
 cache_read = 0.50
+service_tiers = { batch = 0.5, fast = 2, us = 1.1, priority = 1 }
 
+# Fast 在 2026-11-30 移除；保留倍率是為了計算之前的用量（官方上市時公布 $10／$50）。
 [models."claude-opus-4-8"]
 input = 5
 output = 25
 cache_write_5m = 6.25
 cache_write_1h = 10
 cache_read = 0.50
+service_tiers = { batch = 0.5, fast = 2, us = 1.1, priority = 1 }
 
+# Fast 是 $30／$150（牌價的 6 倍），在 2026-07-24 移除；Opus 4.6 同價，在 2026-06-29 移除。
 [models."claude-opus-4-7"]
 input = 5
 output = 25
 cache_write_5m = 6.25
 cache_write_1h = 10
 cache_read = 0.50
+service_tiers = { batch = 0.5, fast = 6, us = 1.1, priority = 1 }
 
 [models."claude-opus-4-6"]
 input = 5
@@ -130,6 +163,7 @@ output = 25
 cache_write_5m = 6.25
 cache_write_1h = 10
 cache_read = 0.50
+service_tiers = { batch = 0.5, fast = 6, us = 1.1, priority = 1 }
 
 # 官方預告 2027-01-22 退役；紀錄裡的名稱可能帶日期，例如 claude-opus-4-5-20251101
 [models."claude-opus-4-5*"]
@@ -138,6 +172,7 @@ output = 25
 cache_write_5m = 6.25
 cache_write_1h = 10
 cache_read = 0.50
+service_tiers = { batch = 0.5, priority = 1 }
 
 [models."claude-sonnet-5-6"]
 input = 2
@@ -145,8 +180,20 @@ output = 10
 cache_write_5m = 2.50
 cache_write_1h = 4
 cache_read = 0.10
+service_tiers = { batch = 0.5, us = 1.1, priority = 1 }
 
+# 2026-10-07 起快取讀取由 0.20 降為 0.10，其他不變。
+#   https://platform.claude.com/docs/en/release-notes/overview
 [models."claude-sonnet-5-5"]
+input = 2
+output = 10
+cache_write_5m = 2.50
+cache_write_1h = 4
+cache_read = 0.20
+service_tiers = { batch = 0.5, us = 1.1, priority = 1 }
+
+[[models."claude-sonnet-5-5".price_changes]]
+effective_from = 2026-10-07
 input = 2
 output = 10
 cache_write_5m = 2.50
@@ -159,6 +206,7 @@ output = 10
 cache_write_5m = 2.50
 cache_write_1h = 4
 cache_read = 0.20
+service_tiers = { batch = 0.5, us = 1.1, priority = 1 }
 
 [models."claude-sonnet-4-6"]
 input = 3
@@ -166,6 +214,7 @@ output = 15
 cache_write_5m = 3.75
 cache_write_1h = 6
 cache_read = 0.30
+service_tiers = { batch = 0.5, us = 1.1, priority = 1 }
 
 # 官方：單次請求輸入（含快取讀寫）超過 100,000 token 時整筆改用較高價格。
 [models."claude-haiku-5-5"]
@@ -175,6 +224,7 @@ cache_write_5m = 0.125
 cache_write_1h = 0.20
 cache_read = 0.01
 long_context_threshold = 100000
+service_tiers = { batch = 0.5, us = 1.1, priority = 1 }
 
 [models."claude-haiku-5-5".long_context]
 input = 0.50
@@ -190,9 +240,43 @@ output = 5
 cache_write_5m = 1.25
 cache_write_1h = 2
 cache_read = 0.10
+service_tiers = { batch = 0.5, priority = 1 }
+
+# 已退役的模型，只為了統計舊紀錄。
+[models."claude-opus-4-1*"]
+input = 15
+output = 75
+cache_write_5m = 18.75
+cache_write_1h = 30
+cache_read = 1.50
+service_tiers = { batch = 0.5, priority = 1 }
+
+[models."claude-opus-4-20250514"]
+input = 15
+output = 75
+cache_write_5m = 18.75
+cache_write_1h = 30
+cache_read = 1.50
+service_tiers = { batch = 0.5, priority = 1 }
+
+[models."claude-sonnet-4-5*"]
+input = 3
+output = 15
+cache_write_5m = 3.75
+cache_write_1h = 6
+cache_read = 0.30
+service_tiers = { batch = 0.5, priority = 1 }
+
+[models."claude-sonnet-4-20250514"]
+input = 3
+output = 15
+cache_write_5m = 3.75
+cache_write_1h = 6
+cache_read = 0.30
+service_tiers = { batch = 0.5, priority = 1 }
 
 # ---------- OpenAI / Codex（官方價，Standard 方案）----------
-# 來源：https://developers.openai.com/api/docs/pricing （查價日期 2026-12-23）
+# 來源：https://developers.openai.com/api/docs/pricing （查價日期 2027-01-01）
 # OpenAI 的快取寫入分 30 分鐘與 12 小時兩種價格，對應方式：
 #   cache_write_5m ← 官方 30 分鐘價（Codex 紀錄的快取寫入都算在這一欄）
 #   cache_write_1h ← 官方 12 小時價（Codex 紀錄不會用到這一欄）
@@ -200,6 +284,11 @@ cache_read = 0.10
 # 推理 token 含在輸出內、以輸出價計。
 # 官方：單次請求輸入（含快取）超過 272,000 token 時整筆改用長上下文價，所以有 long_context 的模型都寫
 # long_context_threshold = 272000。
+# 計價方案（service_tiers）：Batch、Flex 半價；Fast（回應裡可能寫成舊名 priority）依模型 1.67～2.5 倍；
+# Ultrafast 6 倍（gpt-6.2 的兩個模型到 2027-02-28 是優惠價 3 倍，以太平洋時間為準）。
+# 官方沒有提供某個方案的模型就不寫。沒有列入、因為回應裡看不出來：指定資料處理地區 +10%、
+# FedRAMP +10%、Private Inference +40%、背景請求選 2 小時或 8 小時完成的 7 折與 6 折。
+# 調價的日期來自 https://developers.openai.com/api/docs/changelog ，官方沒有寫時區的照費率表的規則用 UTC。
 
 [models."gpt-6.3-astra"]
 input = 8.00
@@ -208,6 +297,7 @@ cache_write_5m = 10.00
 cache_write_1h = 20.00
 cache_read = 0.40
 long_context_threshold = 272000
+service_tiers = { batch = 0.5, fast = 2, priority = 2 }
 
 [models."gpt-6.3-astra".long_context]
 input = 16.00
@@ -223,8 +313,25 @@ cache_write_5m = 10.00
 cache_write_1h = 20.00
 cache_read = 0.40
 long_context_threshold = 272000
+service_tiers = { batch = 0.5, fast = 2, priority = 2, ultrafast = 3 }
 
 [models."gpt-6.2-astra".long_context]
+input = 16.00
+output = 60.00
+cache_write_5m = 20.00
+cache_write_1h = 40.00
+cache_read = 0.80
+
+[[models."gpt-6.2-astra".price_changes]]
+effective_from = 2027-03-01T00:00:00-08:00
+input = 8.00
+output = 40.00
+cache_write_5m = 10.00
+cache_write_1h = 20.00
+cache_read = 0.40
+service_tiers = { batch = 0.5, fast = 2, priority = 2, ultrafast = 6 }
+
+[models."gpt-6.2-astra".price_changes.long_context]
 input = 16.00
 output = 60.00
 cache_write_5m = 20.00
@@ -238,6 +345,7 @@ cache_write_5m = 12.50
 cache_write_1h = 25.00
 cache_read = 1.00
 long_context_threshold = 272000
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2, priority = 2, ultrafast = 6 }
 
 [models."gpt-6-astra".long_context]
 input = 20.00
@@ -253,8 +361,25 @@ cache_write_5m = 2.50
 cache_write_1h = 5.00
 cache_read = 0.10
 long_context_threshold = 272000
+service_tiers = { batch = 0.5, fast = 2, priority = 2, ultrafast = 3 }
 
 [models."gpt-6.2-sol".long_context]
+input = 4.00
+output = 15.00
+cache_write_5m = 5.00
+cache_write_1h = 10.00
+cache_read = 0.20
+
+[[models."gpt-6.2-sol".price_changes]]
+effective_from = 2027-03-01T00:00:00-08:00
+input = 2.00
+output = 10.00
+cache_write_5m = 2.50
+cache_write_1h = 5.00
+cache_read = 0.10
+service_tiers = { batch = 0.5, fast = 2, priority = 2, ultrafast = 6 }
+
+[models."gpt-6.2-sol".price_changes.long_context]
 input = 4.00
 output = 15.00
 cache_write_5m = 5.00
@@ -268,6 +393,7 @@ cache_write_5m = 2.50
 cache_write_1h = 5.00
 cache_read = 0.10
 long_context_threshold = 272000
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2, priority = 2, ultrafast = 6 }
 
 [models."gpt-6.1-sol".long_context]
 input = 4.00
@@ -283,6 +409,7 @@ cache_write_5m = 2.50
 cache_write_1h = 5.00
 cache_read = 0.20
 long_context_threshold = 272000
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2, priority = 2 }
 
 [models."gpt-6-sol".long_context]
 input = 4.00
@@ -298,6 +425,7 @@ cache_write_5m = 1.25
 cache_write_1h = 2.50
 cache_read = 0.05
 long_context_threshold = 272000
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2, priority = 2 }
 
 [models."gpt-6.1-terra".long_context]
 input = 2.00
@@ -313,6 +441,7 @@ cache_write_5m = 0.125
 cache_write_1h = 0.25
 cache_read = 0.01
 long_context_threshold = 272000
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2, priority = 2 }
 
 [models."gpt-6-luna".long_context]
 input = 0.20
@@ -321,6 +450,7 @@ cache_write_5m = 0.25
 cache_write_1h = 0.50
 cache_read = 0.02
 
+# 2026-08-21～2026-11-30 是促銷價，之後恢復原價。
 [models."gpt-5.6-sol"]
 input = 5.00
 output = 30.00
@@ -328,6 +458,7 @@ cache_write_5m = 6.25
 cache_write_1h = 12.50
 cache_read = 0.50
 long_context_threshold = 272000
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2, priority = 2 }
 
 [models."gpt-5.6-sol".long_context]
 input = 10.00
@@ -336,30 +467,94 @@ cache_write_5m = 12.50
 cache_write_1h = 25.00
 cache_read = 1.00
 
+[[models."gpt-5.6-sol".price_changes]]
+effective_from = 2026-08-21
+input = 4.00
+output = 20.00
+cache_write_5m = 5.00
+cache_write_1h = 10.00
+cache_read = 0.40
+
+[models."gpt-5.6-sol".price_changes.long_context]
+input = 8.00
+output = 30.00
+cache_write_5m = 10.00
+cache_write_1h = 20.00
+cache_read = 0.80
+
+[[models."gpt-5.6-sol".price_changes]]
+effective_from = 2026-12-01
+input = 5.00
+output = 30.00
+cache_write_5m = 6.25
+cache_write_1h = 12.50
+cache_read = 0.50
+
+[models."gpt-5.6-sol".price_changes.long_context]
+input = 10.00
+output = 45.00
+cache_write_5m = 12.50
+cache_write_1h = 25.00
+cache_read = 1.00
+
+# 2026-07-30 起降價 20%。
 [models."gpt-5.6-terra"]
+input = 2.50
+output = 15.00
+cache_write_5m = 3.125
+cache_write_1h = 6.25
+cache_read = 0.25
+long_context_threshold = 272000
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2, priority = 2 }
+
+[models."gpt-5.6-terra".long_context]
+input = 5.00
+output = 22.50
+cache_write_5m = 6.25
+cache_write_1h = 12.50
+cache_read = 0.50
+
+[[models."gpt-5.6-terra".price_changes]]
+effective_from = 2026-07-30
 input = 2.00
 output = 12.00
 cache_write_5m = 2.50
 cache_write_1h = 5.00
 cache_read = 0.20
-long_context_threshold = 272000
 
-[models."gpt-5.6-terra".long_context]
+[models."gpt-5.6-terra".price_changes.long_context]
 input = 4.00
 output = 18.00
 cache_write_5m = 5.00
 cache_write_1h = 10.00
 cache_read = 0.40
 
+# 2026-07-30 起降價 80%。
 [models."gpt-5.6-luna"]
+input = 1.00
+output = 6.00
+cache_write_5m = 1.25
+cache_write_1h = 2.50
+cache_read = 0.10
+long_context_threshold = 272000
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2, priority = 2 }
+
+[models."gpt-5.6-luna".long_context]
+input = 2.00
+output = 9.00
+cache_write_5m = 2.50
+cache_write_1h = 5.00
+cache_read = 0.20
+
+[[models."gpt-5.6-luna".price_changes]]
+effective_from = 2026-07-30
 input = 0.20
 output = 1.20
 cache_write_5m = 0.25
 cache_write_1h = 0.50
 cache_read = 0.02
-long_context_threshold = 272000
 
-[models."gpt-5.6-luna".long_context]
+[models."gpt-5.6-luna".price_changes.long_context]
 input = 0.40
 output = 1.80
 cache_write_5m = 0.50
@@ -373,6 +568,7 @@ output = 30.00
 cache_write = 5.00
 cache_read = 0.50
 long_context_threshold = 272000
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2.5, priority = 2.5 }
 
 [models."gpt-5.5".long_context]
 input = 10.00
@@ -386,6 +582,7 @@ output = 15.00
 cache_write = 2.50
 cache_read = 0.25
 long_context_threshold = 272000
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2, priority = 2 }
 
 [models."gpt-5.4".long_context]
 input = 5.00
@@ -399,69 +596,287 @@ input = 1.75
 output = 14.00
 cache_write = 1.75
 cache_read = 0.175
+service_tiers = { fast = 2, priority = 2 }
 
 [models."gpt-5.4-mini"]
 input = 0.75
 output = 4.50
 cache_write = 0.75
 cache_read = 0.075
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2, priority = 2 }
+
+[models."gpt-5.4-nano"]
+input = 0.20
+output = 1.25
+cache_write = 0.20
+cache_read = 0.02
+service_tiers = { batch = 0.5, flex = 0.5 }
+
+[models."gpt-5.2"]
+input = 1.75
+output = 14.00
+cache_write = 1.75
+cache_read = 0.175
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2, priority = 2 }
+
+[models."gpt-5.1"]
+input = 1.25
+output = 10.00
+cache_write = 1.25
+cache_read = 0.125
+service_tiers = { batch = 0.5, flex = 0.5, fast = 2, priority = 2 }
+
+# gpt-4.1、gpt-4o 系列的 Batch 沒有快取折扣：快取讀取和批次的輸入同價。
+[models."gpt-4.1"]
+input = 2.00
+output = 8.00
+cache_write = 2.00
+cache_read = 0.50
+service_tiers = { batch = { default = 0.5, cache_read = 2 }, fast = 1.75, priority = 1.75 }
+
+[models."gpt-4.1-mini"]
+input = 0.40
+output = 1.60
+cache_write = 0.40
+cache_read = 0.10
+service_tiers = { batch = { default = 0.5, cache_read = 2 }, fast = 1.75, priority = 1.75 }
+
+[models."gpt-4o"]
+input = 2.50
+output = 10.00
+cache_write = 2.50
+cache_read = 1.25
+service_tiers = { batch = { default = 0.5, cache_read = 1 }, fast = 1.7, priority = 1.7 }
+
+# 第一版 gpt-4o 比較貴，而且沒有快取折扣（官方價格頁到 2026 年 8 月還單獨列出）。
+[models."gpt-4o-2024-05-13"]
+input = 5.00
+output = 15.00
+cache_write = 5.00
+cache_read = 5.00
+service_tiers = { batch = 0.5, fast = 1.75, priority = 1.75 }
+
+[models."gpt-4o-mini"]
+input = 0.15
+output = 0.60
+cache_write = 0.15
+cache_read = 0.075
+service_tiers = { batch = { default = 0.5, cache_read = 1 }, fast = 1.6666666666666667, priority = 1.6666666666666667 }
+
+# pro 模型沒有快取折扣：快取讀取照一般輸入價計。
+[models."gpt-5.5-pro"]
+input = 30.00
+output = 180.00
+cache_write = 30.00
+cache_read = 30.00
+long_context_threshold = 272000
+service_tiers = { batch = 0.5, flex = 0.5 }
+
+[models."gpt-5.5-pro".long_context]
+input = 60.00
+output = 270.00
+cache_write = 60.00
+cache_read = 60.00
+
+[models."gpt-5.4-pro"]
+input = 30.00
+output = 180.00
+cache_write = 30.00
+cache_read = 30.00
+long_context_threshold = 272000
+service_tiers = { batch = 0.5, flex = 0.5 }
+
+[models."gpt-5.4-pro".long_context]
+input = 60.00
+output = 270.00
+cache_write = 60.00
+cache_read = 60.00
+
+[models."gpt-5.2-pro"]
+input = 21.00
+output = 168.00
+cache_write = 21.00
+cache_read = 21.00
+service_tiers = { batch = 0.5 }
+
+# 向量模型只收輸入。
+[models."text-embedding-3-small"]
+input = 0.02
+output = 0
+cache_write = 0.02
+cache_read = 0.02
+service_tiers = { batch = 0.5 }
+
+[models."text-embedding-3-large"]
+input = 0.13
+output = 0
+cache_write = 0.13
+cache_read = 0.13
+service_tiers = { batch = 0.5 }
+
+[models."text-embedding-ada-002"]
+input = 0.10
+output = 0
+cache_write = 0.10
+cache_read = 0.10
+service_tiers = { batch = 0.5 }
 
 # ---------- Gemini（Google 官方價，Standard 付費方案）----------
-# 來源：https://aistudio.google.com/docs/pricing （查價日期 2026-12-13）
+# 來源：https://aistudio.google.com/docs/pricing （查價日期 2027-01-01）
 # 輸出價已包含推理（thinking）token。Gemini 的隱含快取不收寫入費，
 # 所以快取寫入照一般輸入價計（等於不另外加價）；快取存放的每小時費用沒有計入。
-# 官方預告：2027-01-12 起 Gemini 4 的快取寫入改為輸入價 × 1.25，屆時請自行更新。
+# 官方：2027-01-12 起所有 Gemini 4 模型的快取寫入改為輸入價 × 1.25，其他價格不變；Gemini 3 以前的模型不受影響。
+#   https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes
+#   Gemini 的用量紀錄只有快取讀取、沒有快取寫入的 token 數，所以從 Gemini CLI 與 API 回應算不出這筆加價，
+#   只有另外記下快取寫入的紀錄（例如 CSV）會套用。
+#   Batch 不在這次調整內，寫入仍照原本的輸入價：調價後的寫入價 × 0.4 ＝ 原本的輸入價 × 0.5。
+# 官方頁沒有寫調價以哪個時區為準，這裡照費率表的規則用 UTC。
+# 計價方案（service_tiers）：Batch、Flex 半價；Priority 1.8 倍。快取讀取在三個舊模型上沒有半價，逐項寫明。
+# 沒有列入、因為紀錄裡看不出來：邀請制的 Contributor 方案（Standard 的半價）、
+# 在 Google Cloud 上指定區域（非 global 端點）的 +10%。
+# Gemini 3 Flash Preview、3.1 Flash-Lite、2.5 Flash-Lite 的音訊輸入比較貴（2～3 倍），這裡是文字、圖片、影片的價格。
 
+# 上市優惠價到 2026-11-30 為止。
 [models."gemini-4-carbon"]
+input = 2.00
+output = 10.00
+cache_write = 2.00
+cache_read = 0.10
+service_tiers = { batch = 0.5, flex = 0.5, priority = 1.8 }
+
+[[models."gemini-4-carbon".price_changes]]
+effective_from = 2026-12-01
 input = 4.00
 output = 20.00
 cache_write = 4.00
 cache_read = 0.20
 
-# 已淘汰，2026-12-15 起轉到 gemini-4-carbon，價格相同。
+[[models."gemini-4-carbon".price_changes]]
+effective_from = 2027-01-12
+input = 4.00
+output = 20.00
+cache_write = 5.00
+cache_read = 0.20
+service_tiers = { batch = { default = 0.5, cache_write = 0.4 }, flex = 0.5, priority = 1.8 }
+
+# 已淘汰，2026-12-15 起轉到 gemini-4-carbon，價格相同（優惠價也是到 2026-11-30）。
 [models."gemini-4-argon"]
+input = 2.00
+output = 10.00
+cache_write = 2.00
+cache_read = 0.10
+service_tiers = { batch = 0.5, flex = 0.5, priority = 1.8 }
+
+[[models."gemini-4-argon".price_changes]]
+effective_from = 2026-12-01
 input = 4.00
 output = 20.00
 cache_write = 4.00
 cache_read = 0.20
+
+[[models."gemini-4-argon".price_changes]]
+effective_from = 2027-01-12
+input = 4.00
+output = 20.00
+cache_write = 5.00
+cache_read = 0.20
+service_tiers = { batch = { default = 0.5, cache_write = 0.4 }, flex = 0.5, priority = 1.8 }
 
 [models."gemini-4-neon"]
 input = 3.00
 output = 15.00
 cache_write = 3.00
 cache_read = 0.15
+service_tiers = { batch = 0.5, flex = 0.5, priority = 1.8 }
+
+[[models."gemini-4-neon".price_changes]]
+effective_from = 2027-01-12
+input = 3.00
+output = 15.00
+cache_write = 3.75
+cache_read = 0.15
+service_tiers = { batch = { default = 0.5, cache_write = 0.4 }, flex = 0.5, priority = 1.8 }
 
 [models."gemini-4-hydrogen"]
 input = 1.50
 output = 7.50
 cache_write = 1.50
 cache_read = 0.075
+service_tiers = { batch = 0.5, flex = 0.5, priority = 1.8 }
 
-# 2026-12-31 以前的價格；官方預告 2027-01-01 起全部加倍（輸入 1.50、輸出 7.50、快取讀取 0.15）。
+[[models."gemini-4-hydrogen".price_changes]]
+effective_from = 2027-01-12
+input = 1.50
+output = 7.50
+cache_write = 1.875
+cache_read = 0.075
+service_tiers = { batch = { default = 0.5, cache_write = 0.4 }, flex = 0.5, priority = 1.8 }
+
+[models."gemini-helium"]
+input = 1.50
+output = 7.50
+cache_write = 1.50
+cache_read = 0.075
+service_tiers = { batch = 0.5, flex = 0.5, priority = 1.8 }
+
+[[models."gemini-helium".price_changes]]
+effective_from = 2027-01-12
+input = 1.50
+output = 7.50
+cache_write = 1.875
+cache_read = 0.075
+service_tiers = { batch = { default = 0.5, cache_write = 0.4 }, flex = 0.5, priority = 1.8 }
+
+# 官方：gemini-3.8-flash 與 gemini-3.6-flash 的價格到 2026-12-31 為止，2027-01-01 起全部加倍。
 [models."gemini-3.8-flash"]
 input = 0.75
 output = 3.75
 cache_write = 0.75
 cache_read = 0.075
+service_tiers = { batch = 0.5, flex = 0.5, priority = 1.8 }
 
+[[models."gemini-3.8-flash".price_changes]]
+effective_from = 2027-01-01
+input = 1.50
+output = 7.50
+cache_write = 1.50
+cache_read = 0.15
+
+# 2026-08-13～2026-12-31 是半價，前後都是原價。
 [models."gemini-3.6-flash"]
+input = 1.50
+output = 7.50
+cache_write = 1.50
+cache_read = 0.15
+service_tiers = { batch = 0.5, flex = 0.5, priority = 1.8 }
+
+[[models."gemini-3.6-flash".price_changes]]
+effective_from = 2026-08-13
 input = 0.75
 output = 3.75
 cache_write = 0.75
 cache_read = 0.075
+
+[[models."gemini-3.6-flash".price_changes]]
+effective_from = 2027-01-01
+input = 1.50
+output = 7.50
+cache_write = 1.50
+cache_read = 0.15
 
 [models."gemini-3.5-flash-lite"]
 input = 0.30
 output = 2.50
 cache_write = 0.30
 cache_read = 0.03
+service_tiers = { batch = 0.5, flex = 0.5, priority = 1.8 }
 
-# 文字／圖片／影片的價格（音訊輸入另計）。
 [models."gemini-3.1-flash-lite"]
 input = 0.25
 output = 1.50
 cache_write = 0.25
 cache_read = 0.025
+service_tiers = { batch = 0.5, flex = 0.5, priority = 1.8 }
 
 # 含 gemini-3.1-pro-preview-customtools。官方 20 萬以上改用較高價格，門檻和這裡相同。
 [models."gemini-3.1-pro-preview*"]
@@ -469,6 +884,7 @@ input = 2.00
 output = 12.00
 cache_write = 2.00
 cache_read = 0.20
+service_tiers = { batch = { default = 0.5, cache_read = 1 }, flex = { default = 0.5, cache_read = 1 }, priority = 1.8 }
 
 [models."gemini-3.1-pro-preview*".long_context]
 input = 4.00
@@ -481,17 +897,20 @@ input = 0.50
 output = 3.00
 cache_write = 0.50
 cache_read = 0.05
+service_tiers = { batch = { default = 0.5, cache_read = 1 }, flex = { default = 0.5, cache_read = 1 }, priority = 1.8 }
 
 [models."gemini-2.5-flash-lite"]
 input = 0.10
 output = 0.40
 cache_write = 0.10
 cache_read = 0.01
+service_tiers = { batch = { default = 0.5, cache_read = 1 }, flex = { default = 0.5, cache_read = 1 }, priority = 1.8 }
 
 # ---------- DeepSeek（官方價）----------
-# 來源：https://api-docs.deepseek.com/quick_start/pricing （查價日期 2026-12-13）
-# 官方分尖峰與離峰兩種價格（離峰半價；尖峰為週一至週五 UTC 01:00–04:00、06:00–10:00）。
-# 這裡一律用尖峰價，算出來的是上限估計；大多在離峰使用的話，可以把價格減半。
+# 來源：https://api-docs.deepseek.com/quick_start/pricing （查價日期 2027-01-01）
+# 官方分尖峰與離峰兩種價格（離峰半價；尖峰為週一至週五 UTC 01:00–04:00、06:00–10:00，中國法定假日除外）。
+# 這裡一律用尖峰價，算出來的是上限估計；大多在離峰使用的話，可以把價格減半（2026-08-16 以前不分時段）。
+# 調價的時間來自官方公告：https://api-docs.deepseek.com/news/news260813 、 https://api-docs.deepseek.com/news/news260910
 # 快取命中 → cache_read；快取未命中 → input。DeepSeek 不收快取寫入費，寫入照一般輸入價計。
 # 推理（thinking）token 以輸出價計。
 
@@ -501,19 +920,40 @@ output = 1.20
 cache_write = 0.30
 cache_read = 0.006
 
-# 舊名稱，官方仍接受並以 deepseek-flash 的價格計費。
+# 舊名稱，2026-09-10 起官方以 deepseek-flash 的價格計費。
 [models."deepseek-v4-flash*"]
+input = 0.14
+output = 0.28
+cache_write = 0.14
+cache_read = 0.0028
+
+[[models."deepseek-v4-flash*".price_changes]]
+effective_from = 2026-08-16T16:00:00Z
+input = 0.44
+output = 1.32
+cache_write = 0.44
+cache_read = 0.014
+
+[[models."deepseek-v4-flash*".price_changes]]
+effective_from = 2026-09-10T04:00:00Z
 input = 0.30
 output = 1.20
 cache_write = 0.30
 cache_read = 0.006
 
 [models."deepseek-v4-pro"]
+input = 0.435
+output = 0.87
+cache_write = 0.435
+cache_read = 0.003625
+
+[[models."deepseek-v4-pro".price_changes]]
+effective_from = 2026-08-16T16:00:00Z
 input = 1.32
 output = 3.96
 cache_write = 1.32
 cache_read = 0.044
 
-# 沒有放進來的模型（查不到官方價，會顯示「未定價」）：
-#   codex-auto-review
+# 沒有放進來的模型會顯示「未定價」：官方沒有公布價格的（例如 codex-auto-review），
+# 以及部分較舊或已停用的模型（例如 gpt-5、o3、gemini-2.5-pro、gemini-2.5-flash、deepseek-chat）。
 # 知道價格後照上面的格式加一個區段即可。

@@ -17,6 +17,7 @@ from tokencost.formatters import (
     format_cost,
     format_percent,
     format_savings,
+    money,
     project_labels,
     render_json,
     render_table,
@@ -89,6 +90,13 @@ class TestTable:
 
     def test_currency_in_header(self, report: Report) -> None:
         assert "費用(EUR)" in render_table(report, "EUR").splitlines()[0]
+
+    def test_rounding_noise_has_no_minus_sign(self) -> None:
+        assert money(-6.7e-19, "USD") == "$0.00"
+        assert money(-0.004, "USD") == "$0.00"
+        assert money(-0.006, "USD") == "-$0.01"
+        assert format_percent(-4e-20) == "0.0%"
+        assert format_percent(-0.001) == "-0.1%"
 
     def test_empty_report(self) -> None:
         assert "沒有任何用量" in render_table(Report(group_by=("date",)))

@@ -6,11 +6,10 @@ import csv
 import io
 import json
 import os
+import re
 import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -18,6 +17,8 @@ from tests.conftest import (
     ROOT,
     SAMPLE_LOGS,
     TEST_RATES_TOML,
+    Run,
+    Runner,
     Writer,
     available_backends,
     claude_line,
@@ -33,27 +34,6 @@ from tokencost.rates import BUNDLED_NAME, user_rates_path
 
 CLAUDE_DIR = str(SAMPLE_LOGS / "claude")
 CODEX_DIR = str(SAMPLE_LOGS / "codex")
-
-
-class Run:
-    def __init__(self, code: int, out: str, err: str) -> None:
-        self.code, self.out, self.err = code, out, err
-
-    def json(self) -> Any:
-        return json.loads(self.out)
-
-
-Runner = Callable[..., Run]
-
-
-@pytest.fixture
-def run(capsys: pytest.CaptureFixture[str]) -> Runner:
-    def _run(*args: str) -> Run:
-        code = cli.main(list(args))
-        captured = capsys.readouterr()
-        return Run(code, captured.out, captured.err)
-
-    return _run
 
 
 @pytest.fixture
@@ -136,6 +116,12 @@ class TestSampleLogs:
     def test_utc_offset_changes_day(self, sample: Runner) -> None:
         rows = sample("--format", "json", "--by", "date", "--utc-offset", "0").json()["rows"]
         assert {r["date"]: r["requests"] for r in rows} == {"2026-12-01": 2, "2026-12-02": 3}
+
+    @pytest.mark.parametrize("args", [("--utc-offset", "-05:00"), ("--utc-offset", "-5"), ("--utc-offset=-05:00",)])
+    def test_negative_utc_offset(self, sample: Runner, args: tuple[str, ...]) -> None:
+        r = sample(*args, "--format", "json", "--by", "date")
+        assert {row["date"]: row["requests"] for row in r.json()["rows"]} == {"2026-11-30": 1, "2026-12-01": 4}
+        assert r.json()["utc_offset"] == "-05:00"
 
     @pytest.mark.parametrize(
         ("args", "requests"),
@@ -469,6 +455,9 @@ class TestEndToEnd:
         assert r.code == 0
         assert "略過 1 個壓縮紀錄" in r.err
         assert "沒有任何用量" in r.out
+        # uv 與 pipx 裝的工具有自己的環境，只說 pip install 的話照做也沒有用
+        for command in ('uv tool install --force "tokencost[zst] @ ', "pipx inject tokencost zstandard"):
+            assert command in r.err
 
     def test_parallel_run_matches_serial(self, run: Runner, write: Writer, tmp_path: Path, rates_file: Path) -> None:
         for i in range(12):
@@ -505,6 +494,29 @@ class TestEndToEnd:
         out = done.stdout.decode("utf-8")
         assert out.splitlines()[0].startswith("專案")
         assert "掃描 3 個檔案" in done.stderr.decode("utf-8")
+
+    @pytest.mark.parametrize(
+        "command", [("report", "--input", "LOGS"), ("watch", "LOGS", "--once"), ("doctor",), ("--help",)]
+    )
+    def test_reader_that_stops_early_is_not_an_error(self, command: tuple[str, ...]) -> None:
+        """tokencost | head：另一端先關掉時安靜結束，不顯示內部錯誤或 Python 的錯誤訊息。"""
+        reader, writer = os.pipe()
+        os.close(reader)
+        args = [str(SAMPLE_LOGS) if a == "LOGS" else a for a in command]
+        try:
+            done = subprocess.run(
+                [sys.executable, "-m", "tokencost", *args],
+                cwd=ROOT,
+                stdout=writer,
+                stderr=subprocess.PIPE,
+                timeout=120,
+                check=False,
+            )
+        finally:
+            os.close(writer)
+        err = done.stderr.decode("utf-8")
+        assert done.returncode == 1
+        assert not re.search("錯誤|Errno|Exception|Traceback", err), err
 
 
 # ---------------------------------------------------------------- 幣別、快取指標、多格式、HTML、快取
@@ -827,7 +839,8 @@ class TestWatchCommand:
             "--rates",
             str(sample_rates),
         )
-        assert r.code == 0, r.err
+        assert r.code == 4, r.err  # 範例紀錄有一個沒有費率的模型和一行壞行
+        assert "claude-future-9" in r.err
         assert "09:00 開始 → 14:00 重置" in r.out
         assert "預算 $1.00" in r.out
         assert "\x1b[" not in r.out  # 不是終端機就不用顏色
@@ -907,6 +920,13 @@ class TestWatchCommand:
 )
 def test_parse_duration(value: str, seconds: float) -> None:
     assert cli.parse_duration(value) == seconds
+
+
+@pytest.mark.parametrize("name", ["README.md", "README.en.md"])
+def test_readme_installs_this_version(name: str) -> None:
+    """升版時忘了改 README，會教人裝到舊版。"""
+    pinned = re.findall(r"TokenCost@v(\d+\.\d+\.\d+)", (ROOT / name).read_text(encoding="utf-8"))
+    assert set(pinned) == {__version__}
 
 
 def test_help_lists_new_commands(run: Runner) -> None:

@@ -54,7 +54,7 @@ def test_merge_max_takes_largest_of_each_token_field() -> None:
     a = Usage("k", "claude", 1.0, "p", "m", "s", 10, 5, 0, 3, 0, 100)
     b = Usage("k", "claude", 2.0, "q", "n", "t", 1, 50, 20, 3, 7, 90)
     merged = merge_max(a, b)
-    assert merged[6:] == (10, 50, 20, 3, 7, 100)
+    assert merged[6:12] == (10, 50, 20, 3, 7, 100)
     assert (merged.ts, merged.project, merged.model, merged.session) == (1.0, "p", "m", "s")  # 其他欄位保留第一筆
 
 

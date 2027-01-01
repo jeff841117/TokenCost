@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from tokencost.gate import EXIT_INCOMPLETE
 from tokencost.rates import RateTable
 from tokencost.usage import Usage
 from tokencost.watch import (
@@ -92,6 +93,15 @@ class TestStatus:
         s = compute_status([u(0), u(60), u(120)], RT, now=T0 + 600, window=5 * H, budget=budget, warn_ratio=0.8)
         assert s.level == level
 
+    def test_budget_used_up_exactly_counts_as_over(self) -> None:
+        data = [u(i, inp=100_000) for i in range(10)]  # 10 次 0.1 元，浮點數加起來是 0.9999999999999999
+        s = compute_status(data, RT, now=T0 + 60, window=5 * H, budget=1)
+        assert s.totals.cost_total < 1
+        assert (s.level, s.budget_hit_at) == (OVER, None)
+        text = render_status(s, "USD", OFFSET)
+        assert "⛔ 已超過預算！" in text
+        assert "會達到預算" not in text
+
     def test_rolling_window(self) -> None:
         data = [u(0), u(2 * H), u(3 * H)]
         s = compute_status(data, RT, now=T0 + 3.5 * H, window=2 * H, mode=ROLLING)
@@ -153,6 +163,30 @@ class TestLoop:
         assert out.getvalue() == "畫面\n"
         fine = compute_status([u(0)], RT, now=T0 + 60, window=5 * H, budget=50)
         assert run_watch(lambda now: fine, lambda s: "x", interval=10, once=True, out=io.StringIO()) == 0
+
+    @pytest.mark.parametrize(
+        ("budget", "problems", "allow", "code"),
+        [
+            (50, [], False, 0),
+            (50, ["缺一"], False, EXIT_INCOMPLETE),
+            (50, ["缺一"], True, 0),
+            (0.5, ["缺一"], False, EXIT_OVER_BUDGET),  # 補齊資料只會更多
+            (None, ["缺一"], False, 0),  # 沒有預算就沒有東西要判斷
+        ],
+    )
+    def test_once_with_incomplete_data(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        budget: float | None,
+        problems: list[str],
+        allow: bool,
+        code: int,
+    ) -> None:
+        status = compute_status([u(0)], RT, now=T0 + 60, window=5 * H, budget=budget)
+        status.problems, status.allow_incomplete = problems, allow
+        got = run_watch(lambda now: status, lambda s: "x", interval=10, once=True, out=io.StringIO())
+        assert got == code
+        assert ("缺一" in capsys.readouterr().err) is (code == EXIT_INCOMPLETE)
 
     def test_loop_refreshes_until_ctrl_c(self) -> None:
         calls: list[float] = []

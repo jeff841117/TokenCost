@@ -30,7 +30,7 @@ def ts(s: str) -> float:
 
 def tokens(u: Usage) -> tuple[int, ...]:
     """(輸入, 輸出, 推理, 寫 5m, 寫 1h, 讀)"""
-    return tuple(u[6:])
+    return tuple(u[6:12])
 
 
 # ---------------------------------------------------------------- 註冊表
@@ -188,7 +188,9 @@ class TestCodex:
         r = CODEX.parse(str(path))
         assert (r.bad_lines, r.duplicates, len(r.records)) == (1, 1, 2)
         first, second = r.records
-        assert first == Usage(
+        assert first.key  # 跨檔去重用的識別碼（分叉的 session 會複製歷史）
+        assert first.key != second.key
+        assert first._replace(key=None) == Usage(
             None, "codex", ts("2026-12-03T00:00:03"), "D:\\proj\\gamma", "gpt-x", "sess-42", 400, 50, 10, 0, 0, 600
         )
         assert (second.input, second.reasoning) == (300, 0)

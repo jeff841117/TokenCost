@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from tokencost.rates import (
 )
 
 BASE_MODEL = {"input": 1.0, "output": 2.0, "cache_write_5m": 3.0, "cache_write_1h": 4.0, "cache_read": 0.5}
+CHECKED = datetime(2027, 1, 1, 12, tzinfo=UTC).timestamp()  # 下面的官方價是這一天查的
 
 
 OPUS_1 = '[models."claude-opus-5-5"]\ninput = 1\noutput = 1\ncache_write = 1\ncache_read = 1\n'
@@ -30,8 +32,8 @@ OPUS_4 = '[models."claude-opus-5-5"]\ninput = 4\noutput = 4\ncache_write = 4\nca
 MY_MODEL = '[models."my-model"]\ninput = 3\noutput = 3\ncache_write = 3\ncache_read = 3\n'
 
 
-def found(rt: RateTable, model: str) -> ModelRates:
-    rates = rt.lookup(model)
+def found(rt: RateTable, model: str, ts: float | None = None) -> ModelRates:
+    rates = rt.lookup(model, ts)
     assert rates is not None, model
     return rates
 
@@ -207,7 +209,7 @@ class TestBundled:
     @pytest.mark.parametrize(
         ("model", "prices"),
         [
-            # 官方公開牌價（2026-11）：輸入、輸出、快取寫入 5m、1h、快取讀取
+            # 官方公開牌價（2027-01-01）：輸入、輸出、快取寫入 5m、1h、快取讀取
             ("claude-opus-5-6", (4, 20, 5, 8, 0.20)),
             ("claude-sonnet-5-6", (2, 10, 2.5, 4, 0.10)),
             ("claude-opus-4-5-20251101", (5, 25, 6.25, 10, 0.50)),
@@ -219,9 +221,7 @@ class TestBundled:
         ],
     )
     def test_official_claude_prices(self, model: str, prices: tuple[float, ...]) -> None:
-        rates = RateTable.bundled().lookup(model)
-        assert rates is not None
-        b = rates.base
+        b = found(RateTable.bundled(), model, CHECKED).base
         assert (b.input, b.output, b.cache_write_5m, b.cache_write_1h, b.cache_read) == pytest.approx(prices)
 
     def test_claude_4_6_and_later_have_no_long_context_premium_except_haiku_5_5(self) -> None:
@@ -392,21 +392,27 @@ class TestBundledCoverage:
     @pytest.mark.parametrize(
         ("model", "prices"),
         [
-            # OpenAI 官方價（2026-12-13）：輸入、輸出、寫 5m（30 分鐘）、寫 1h（12 小時）、讀
+            # OpenAI 官方價（2027-01-01）：輸入、輸出、寫 5m（30 分鐘）、寫 1h（12 小時）、讀
             ("gpt-6.3-astra", (8, 40, 10, 20, 0.40)),
             ("gpt-6.2-sol", (2, 10, 2.5, 5, 0.10)),
+            ("gpt-5.6-sol", (5, 30, 6.25, 12.5, 0.50)),
+            ("gpt-5.6-luna", (0.2, 1.2, 0.25, 0.5, 0.02)),
             ("gpt-5.4", (2.5, 15, 2.5, 2.5, 0.25)),
-            # Gemini 官方價（2026-12-13）：沒有寫入費，寫入照輸入價
+            # 帶日期的名稱通常和不帶日期的同價；第一版 gpt-4o 例外，官方單獨標價（2026-08-12 的價格頁）
+            ("gpt-4o-2024-08-06", (2.5, 10, 2.5, 2.5, 1.25)),
+            ("gpt-4o-2024-05-13", (5, 15, 5, 5, 5)),
+            # Gemini 官方價（2027-01-01）：沒有寫入費，寫入照輸入價
             ("gemini-4-carbon", (4, 20, 4, 4, 0.20)),
+            ("gemini-3.6-flash", (1.5, 7.5, 1.5, 1.5, 0.15)),
             ("gemini-3.1-pro-preview-customtools", (2, 12, 2, 2, 0.20)),
-            # DeepSeek 官方價（尖峰，2026-12-13）
+            # DeepSeek 官方價（尖峰，2027-01-01）
             ("deepseek-flash", (0.30, 1.20, 0.30, 0.30, 0.006)),
             ("deepseek-v4-flash-vision-exp", (0.30, 1.20, 0.30, 0.30, 0.006)),
             ("deepseek-v4-pro", (1.32, 3.96, 1.32, 1.32, 0.044)),
         ],
     )
     def test_official_prices(self, model: str, prices: tuple[float, ...]) -> None:
-        b = found(RateTable.bundled(), model).base
+        b = found(RateTable.bundled(), model, CHECKED).base
         assert (b.input, b.output, b.cache_write_5m, b.cache_write_1h, b.cache_read) == pytest.approx(prices)
         assert b.reasoning == b.output
 

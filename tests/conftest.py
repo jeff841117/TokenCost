@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from tokencost import cli
 from tokencost import zstd as zstd_mod
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -168,6 +169,29 @@ def gemini_message(
 
 
 Writer = Callable[..., Path]
+
+
+class Run:
+    def __init__(self, code: int, out: str, err: str) -> None:
+        self.code, self.out, self.err = code, out, err
+
+    def json(self) -> Any:
+        return json.loads(self.out)
+
+
+Runner = Callable[..., Run]
+
+
+@pytest.fixture
+def run(capsys: pytest.CaptureFixture[str]) -> Runner:
+    """從命令列進入點執行，和使用者實際打的指令相同：run("report", "--input", …)。"""
+
+    def _run(*args: str) -> Run:
+        code = cli.main(list(args))
+        captured = capsys.readouterr()
+        return Run(code, captured.out, captured.err)
+
+    return _run
 
 
 @pytest.fixture

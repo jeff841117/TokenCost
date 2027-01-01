@@ -19,7 +19,9 @@ COST_BUCKETS = (0.01, 0.1, 1.0, 10.0)
 
 def request_cost(rates: RateTable, u: Usage) -> float | None:
     """單筆請求的金額（費率表幣別）；沒有費率時回傳 None。"""
-    priced, _ = rates.price(u.model, u.input, u.output, u.reasoning, u.cache_write_5m, u.cache_write_1h, u.cache_read)
+    priced, _ = rates.price(
+        u.model, u.input, u.output, u.reasoning, u.cache_write_5m, u.cache_write_1h, u.cache_read, u.ts, u.tier
+    )
     return None if priced is None else sum(priced[:6])
 
 
@@ -97,6 +99,7 @@ class Summary:
     by_model: list[tuple[str, Totals]]
     top_sessions: list[tuple[str, str, Totals]]  # (session, 專案, 小計)，依金額排序
     unpriced_models: dict[str, int]
+    unknown_tiers: dict[tuple[str, str], int]
     curve: list[tuple[float, float]]  # (從第一筆請求起經過的分鐘數, 累積金額)
 
     @property
@@ -156,6 +159,7 @@ def summarize(
         by_model=[(k[0], t) for k, t in report.rows],
         top_sessions=[(s.session, s.project, s.totals) for s in report.sessions[:top_sessions]],
         unpriced_models=dict(report.unpriced_models),
+        unknown_tiers=dict(report.unknown_tiers),
         curve=curve,
     )
 

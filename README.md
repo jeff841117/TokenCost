@@ -24,14 +24,17 @@
 
 - **多種紀錄格式**：Claude Code、Codex（含 `.jsonl.zst` 壓縮檔）、Gemini CLI 的本機紀錄，以及代理工具記下的
   API 回應（Anthropic／OpenAI／DeepSeek／Gemini）與 CSV 用量表；`--input` 指定的檔案會自動偵測格式
-- **完整計價**：輸入、輸出、推理（thinking）、快取寫入 5 分鐘／1 小時、快取讀取分開計價；超過門檻整筆改套長上下文費率
+- **完整計價**：輸入、輸出、推理（thinking）、快取寫入 5 分鐘／1 小時、快取讀取分開計價；超過門檻整筆改套長上下文費率；
+  Fast、Batch、Flex、Priority、指定美國區依官方倍率計價；已公布的調價依生效日期套用
 - **快取指標**：快取命中率、因快取省下的金額、快取節省率
 - **內建價目表**涵蓋 Claude、OpenAI／Codex、Gemini、DeepSeek 主流模型（附官方來源與查價日期），可以分層覆寫
 - **幣別**：USD、TWD（匯率有預設值，可以設定或用參數覆寫）
 - **輸出**：終端機表格、JSON、CSV，以及**離線的深色 HTML 報表**（單一檔案，不載入任何外部資源）
 - **快又省記憶體**：逐行串流解析、多行程平行處理；沒有變動的紀錄檔沿用解析快取（實際使用紀錄第二次執行快約 7 倍，見 [BENCHMARK.md](BENCHMARK.md)）
-- 自動去除重複紀錄；壞掉的行、截斷的壓縮檔、亂碼、超大單行都不會讓程式中止，最後告訴你略過了什麼
-  （以 1,700 多個隨機破壞的檔案做模糊測試）
+- **接進自動化**：花費超過上限時回傳固定的結束代碼（`--fail-over`）、超過預算時執行指定指令（`--on-alert`）、
+  JSON 有版本號與[正式定義](#json-的正式定義)、可以遮蔽專案名稱（`--redact`）；排程與 CI 的做法見[維運手冊](docs/operations.md)
+- 自動去除重複紀錄；壞掉的行、截斷的壓縮檔、解開後異常巨大的壓縮檔、亂碼、超大單行都不會讓程式中止，最後告訴你略過了什麼
+  （以 1,700 多個隨機破壞的檔案做模糊測試，並用獨立寫的程式核對 100 萬次請求的金額）
 - 只用 Python 標準函式庫，沒有必要的第三方套件
 
 ## 安裝
@@ -61,10 +64,10 @@ cd TokenCost
 pip install -e ".[dev]"
 ```
 
-裝好之後：
+裝好之後，檢查這台電腦能不能正常統計：
 
 ```powershell
-tokencost --version
+tokencost doctor
 ```
 
 不想安裝也可以在專案資料夾裡直接執行 `python -m tokencost`。執行期不需要任何第三方套件。
@@ -141,6 +144,14 @@ tokencost compare runs\claude runs\codex           # 並排比較兩份紀錄
 tokencost audit                                   # 找出快取失效、Context 膨脹、疑似死循環
 tokencost watch --budget 20                       # 即時監控目前 5 小時區塊的消耗
 
+tokencost --by tier,model                         # 依計價方案（標準、Fast、Batch…）與模型
+tokencost --since 2026-12-01 --fail-over 50       # 超過 50 美元時結束代碼為 3
+tokencost compare 上一版 新版 --fail-over 10       # 新版貴超過 10% 時結束代碼為 3
+tokencost html --redact                           # 專案、session 與路徑換成代號，可以交給別人
+
+tokencost doctor                                  # 檢查這台電腦能不能正常統計
+tokencost cache                                   # 看解析快取的位置與大小（--clear 清除）
+tokencost schema report                           # 印出 report --format json 的正式定義
 tokencost rates                                   # 看疊好之後的價目表、每個模型的價格與來源
 tokencost init-rates                              # 產生 ~/.tokencost/rates.toml，在裡面改價格
 ```
@@ -265,7 +276,34 @@ TokenCost watch · 5 小時區塊（對齊訂閱額度重置） · 2026-12-02 12
 - **`rolling` 模式**：最近 N 小時
 - 用掉預算的 80%（`--warn`）以上顯示黃色警告，超過預算顯示紅色 ⛔；不是終端機或設了 `NO_COLOR` 時不使用顏色
 - 每次刷新只重新解析有變動的檔案（記憶體裡的快取），而且只看最近修改過的檔案；結束時才把快取存檔
-- `--once` 適合排程或 CI：只算一次，正常時結束代碼 0、超過預算時 3
+- `--on-alert 指令`：達到警告門檻、超過預算時各執行一次，用環境變數取得目前花費；在門檻附近來回不會重複通知。
+  做法與變數見[維運手冊](docs/operations.md#5-超過預算時通知)
+- `--once` 適合排程或 CI：只算一次，正常時結束代碼 0、超過預算時 3；加上 `--format json` 取得完整數字
+
+## 上限與自動化
+
+`report`、`audit`、`compare` 都可以加 `--fail-over`，讓排程或 CI 用結束代碼判斷花費有沒有超過：
+
+```powershell
+tokencost report --since 2026-12-01 --fail-over 50     # 總費用超過 50（以 --currency 計）
+tokencost audit --fail-over 5                          # 估算浪費的合計超過 5
+tokencost compare runs\baseline runs\new --fail-over 10  # B 的總費用比 A 多出的部分超過 10%
+```
+
+| 結果 | 結束代碼 |
+|---|---|
+| 沒有超過（剛好等於也算） | 0 |
+| 超過 | 3 |
+| 沒有超過，但資料不完整：模型沒有費率、計價方案沒有倍率、檔案讀不到、有壞行 | 4 |
+
+資料不完整時算出來的金額偏低，所以不當作通過，並在標準錯誤逐項列出原因；確定可以接受時加 `--allow-incomplete`。
+報表照樣完整輸出，JSON 的 `gate` 欄位也有判斷結果。
+
+### 遮蔽專案名稱
+
+`report`、`html`、`compare`、`audit` 加上 `--redact`，專案、session 與檔案路徑會換成 `project-1a2b3c4d5e` 這樣的代號，
+金額、token、模型與日期不變。預設每次執行的代號都不同；設定環境變數 `TOKENCOST_REDACT_KEY`（一段隨機文字）後，同一個專案每次的代號都相同。
+自己指定的 `--label-a`、`--title` 與輸出檔名會照原樣輸出。
 
 ## 支援的紀錄格式
 
@@ -279,10 +317,13 @@ TokenCost watch · 5 小時區塊（對齊訂閱額度重置） · 2026-12-02 12
 
 - **沒有 `--input` 時**統計本機三種工具的預設資料夾（不存在就略過）；有 `--input` 時只統計指定的檔案或資料夾，
   每個檔案自動偵測格式（看檔案開頭的內容），偵測不到的會列在提醒裡，可以用 `--adapter` 指定
-- **API 回應紀錄**：每行一個回應（或包在 `response`／`data`／`body`／`result` 欄位裡），認得 Anthropic、
-  OpenAI（Chat Completions 與 Responses）、DeepSeek、Gemini 的用量欄位；時間取 `timestamp`／`created_at`／`created` 等欄位
+- **API 回應紀錄**：每行一個回應（或包在 `response`／`data`／`body`／`result`／`message` 欄位裡），認得 Anthropic、
+  OpenAI（Chat Completions、Responses、嵌入）、DeepSeek、Gemini 的用量欄位；時間取 `timestamp`／`created_at`／`created` 等欄位
+- **批次 API 的結果檔**：OpenAI、Anthropic、Gemini 下載回來的 `.jsonl` 可以直接讀，以批次方案計價；失敗的項目不計。
+  檔案裡沒有時間時用檔案的修改時間，並在最後提醒有幾次
 - **CSV**：第一列是欄位名稱，需要時間、模型與至少一個 token 欄位；`input_tokens` 是不含快取的輸入，
-  `prompt_tokens` 視為含快取（會扣掉快取讀取）。完整欄位別名見 [`tokencost/adapters/csv_logs.py`](tokencost/adapters/csv_logs.py)
+  `prompt_tokens` 視為含快取（會扣掉快取讀取）；選填的 `service_tier` 欄寫計價方案（`batch`、`flex`、`fast` 等）。
+  完整欄位別名見 [`tokencost/adapters/csv_logs.py`](tokencost/adapters/csv_logs.py)
 
 ## 指令與參數
 
@@ -297,6 +338,9 @@ TokenCost watch · 5 小時區塊（對齊訂閱額度重置） · 2026-12-02 12
 | `watch [PATH ...]` | 即時監控目前視窗（5 小時區塊或滾動視窗）的消耗與預算 |
 | `rates` | 顯示疊好之後的價目表（同時檢查格式） |
 | `formats` | 列出支援的紀錄格式 |
+| `doctor` | 檢查費率表、紀錄資料夾、解壓方式、快取與子行程；有錯誤時結束代碼為 1（`--format json` 給程式讀） |
+| `cache [--clear]` | 顯示或刪除解析快取 |
+| `schema NAME` | 印出各指令 JSON 輸出的正式定義 |
 | `init-rates [FILE] [--force]` | 產生可以修改的價目表（預設 `~/.tokencost/rates.toml`） |
 
 ### 共用的參數
@@ -318,11 +362,19 @@ TokenCost watch · 5 小時區塊（對齊訂閱額度重置） · 2026-12-02 12
 | `--currency CODE` | 價目表幣別（USD） | 金額換成這個幣別，例如 `TWD` |
 | `--exchange-rate RATE` | 價目表的 `[exchange_rates]` | 1 單位價目表幣別 = 多少 `--currency` |
 
+`report`、`html`、`compare`、`audit` 另有：
+
+| 參數 | 說明 |
+|---|---|
+| `--redact` | 專案、session 與檔案路徑換成代號，見「[遮蔽專案名稱](#遮蔽專案名稱)」 |
+| `--fail-over LIMIT` | 超過上限時結束代碼為 3，見「[上限與自動化](#上限與自動化)」（`html` 沒有） |
+| `--allow-incomplete` | 搭配 `--fail-over`：資料不完整時也照算出來的金額判斷（`html` 沒有） |
+
 ### `report` 專用
 
 | 參數 | 預設 | 說明 |
 |---|---|---|
-| `--by FIELDS` | `date,project,model` | 分組欄位，用逗號組合：`date`、`month`、`project`、`model`、`source`、`session` |
+| `--by FIELDS` | `date,project,model` | 分組欄位，用逗號組合：`date`、`month`、`project`、`model`、`source`、`session`、`tier`（計價方案） |
 | `--sort KEY` | `key` | `key` 依分組欄位由小到大；`cost`、`tokens`、`requests` 由大到小 |
 | `--limit N` | 全部 | 只列出前 N 列；合計仍包含全部（對表格、JSON、CSV 都有效） |
 | `--format FORMAT` | `table` | `table`、`json`、`csv` |
@@ -378,6 +430,8 @@ TokenCost watch · 5 小時區塊（對齊訂閱額度重置） · 2026-12-02 12
 | `--warn RATIO` | 0.8 | 用掉預算的多少比例開始警告 |
 | `--interval DURATION` | `10s` | 更新間隔（至少 1 秒） |
 | `--once` | — | 只算一次就結束 |
+| `--format FORMAT` | `table` | `table`、`json`；`json` 要和 `--once` 一起用 |
+| `--on-alert COMMAND` | — | 達到警告門檻、超過預算時各執行一次（需要 `--budget`） |
 | `--at DATETIME` | 現在 | 改看某個時間點，例如 `2026-12-13T18:00`（沒寫時區時依 `--utc-offset`） |
 | `--no-color` | — | 不使用顏色 |
 
@@ -389,6 +443,7 @@ TokenCost watch · 5 小時區塊（對齊訂閱額度重置） · 2026-12-02 12
 | `TOKENCOST_CACHE_DIR` | 解析快取的位置（預設 Windows `%LOCALAPPDATA%\tokencost\Cache`、macOS `~/Library/Caches/tokencost`、其他 `~/.cache/tokencost`） |
 | `CLAUDE_CONFIG_DIR`、`CODEX_HOME` | Claude Code、Codex 的資料夾（與工具本身用的變數相同） |
 | `TOKENCOST_ZSTD` | 指定解壓方式：`stdlib`、`zstandard`、`cli`，或 `none` 不讀壓縮檔 |
+| `TOKENCOST_REDACT_KEY` | `--redact` 用的金鑰：設定後同一個名稱每次的代號都相同 |
 | `TOKENCOST_DEBUG` | 設成 `1` 時，內部錯誤顯示完整的 traceback |
 | `NO_COLOR` | 設定任何值時，`watch` 不使用顏色 |
 
@@ -397,9 +452,10 @@ TokenCost watch · 5 小時區塊（對齊訂閱額度重置） · 2026-12-02 12
 | 代碼 | 意思 |
 |---|---|
 | 0 | 成功（篩選後沒有任何用量也算成功） |
-| 1 | 執行失敗：找不到任何紀錄檔、無法寫入輸出檔、`init-rates` 的目標已存在、內部錯誤 |
+| 1 | 執行失敗：找不到任何紀錄檔、無法寫入輸出檔、`init-rates` 的目標已存在、`doctor` 發現錯誤、內部錯誤 |
 | 2 | 用法或設定錯誤：參數不合法、價目表有問題、匯率缺漏、指定的路徑不存在 |
-| 3 | `watch --once`：視窗內的消耗已經超過 `--budget` |
+| 3 | 超過上限：`--fail-over`，或 `watch --once` 視窗內的消耗超過 `--budget` |
+| 4 | 有 `--fail-over`、沒有超過，但資料不完整，不能當作通過 |
 | 130 | 按 Ctrl+C 中斷（`watch` 用 Ctrl+C 結束時是 0） |
 
 ## 價目表
@@ -427,6 +483,7 @@ output = 20
 cache_write_5m = 5
 cache_write_1h = 8
 cache_read = 0.20
+service_tiers = { batch = 0.5, fast = 2, us = 1.1 }  # 選填：其他計價方案是牌價的幾倍
 # reasoning 不寫 = 推理 token 照 output 計價；long_context 不寫 = 沒有長上下文加價
 
 [models."gemini-4-carbon"]
@@ -434,6 +491,19 @@ input = 4.00
 output = 20.00
 cache_write = 4.00               # 5 分鐘與 1 小時同價時寫這一個就好
 cache_read = 0.20
+
+[models."gemini-3.8-flash"]      # 調價前的價格
+input = 0.75
+output = 3.75
+cache_write = 0.75
+cache_read = 0.075
+
+[[models."gemini-3.8-flash".price_changes]]  # 選填：之後每次調價加一段（兩層中括號）
+effective_from = 2027-01-01      # 從這個時間起用下面的價格；不加引號，沒寫時區時以 UTC 為準
+input = 1.50
+output = 7.50
+cache_write = 1.50
+cache_read = 0.15
 
 [models."gpt-6.2-sol"]
 input = 2.00
@@ -457,29 +527,71 @@ cache_read = 0.20
 - 模型名稱可以用萬用字元（`* ? [ ]`）；完全相同的名稱優先，其次是**最長**的萬用字元規則；大小寫有分
 - 少寫、拼錯欄位名稱、負數、`nan`／`inf`、文字等不合法的值，會在**開始掃描前**拒絕，並指出是哪個模型的哪一項
 - 不同幣別的價目表不能混在一起；要整份改用別的幣別，寫 `currency = "TWD"` 加上 `replace_defaults = true`
-- 紀錄裡有、價目表沒有的模型：token 照算，金額顯示「未定價」、不算進合計，並在最後列出模型名稱
-- 內建價格會過時，請以官方價格頁為準（內建檔案的註解寫了各家的來源網址與注意事項，例如 DeepSeek 用尖峰價、Gemini 的預告調價）
+- 紀錄裡有、價目表沒有的模型：token 照算，金額顯示「未定價」、不算進合計，並在最後列出模型名稱。
+  帶日期的名稱（`gpt-5.1-2025-11-13`、`claude-opus-4-5-20251101`）找不到時，改用不帶日期的名稱找
+- `prices_checked = 2026-12-24` 記錄查價日期；超過 90 天沒有重新核對時，報表、比較、稽核與 `doctor` 都會提醒
+- `tokencost rates` 會印出整份費率的**指紋**：兩份報表的 `rates_fingerprint` 相同，表示計價方式完全一樣
+- 內建價格會過時，請以官方價格頁為準（內建檔案的註解寫了各家的來源網址與注意事項，例如 DeepSeek 用尖峰價）
+
+### 計價方案
+
+紀錄裡寫明的方案，依模型的 `service_tiers` 倍率計價：
+
+| 方案 | 從哪裡判斷 |
+|---|---|
+| `fast` | Claude 的 `usage.speed` |
+| `batch`、`flex`、`priority` | `usage.service_tier`、OpenAI 回應的 `service_tier`、批次 API 的結果檔、CSV 的 `service_tier` 欄 |
+| `us` | Claude 的 `usage.inference_geo`（指定美國區） |
+
+- 同時適用兩種時倍率相乘，例如 `fast+us`。有的價格倍率不同時逐項寫：`flex = { default = 0.5, cache_read = 1 }`
+- 模型沒有寫倍率的方案**以牌價計**，並在最後提醒是哪個模型的哪個方案
+- `--by tier` 依方案分組
+
+### 依日期生效的價格
+
+同一個模型可以有多段價格：模型區段本身是最早的價格，之後每次調價加一個 `[[models."模型".price_changes]]`。
+沒寫 `price_changes` 的模型（包含既有的自訂價目表）不分日期，都用同一個價格。
+
+- **依每筆用量的時間選價**：早於 `effective_from` 用前一段，**剛好等於就用新價**。報表橫跨調價日時，前後各用當時的價格，再加總
+- **時區以 UTC 為準**：只寫日期是那一天的 UTC 00:00（台灣時間早上 8 點）。要照其他時區，就連時間一起寫，例如 `2027-01-01T00:00:00-08:00`
+- **`--utc-offset` 不影響價格**，只決定報表怎麼切日。所以用台灣時間看，調價當天早上 8 點以前的用量仍是舊價
+- **每一段都要寫齊價格**，不會沿用前一段；只有 `long_context_threshold` 沒寫時沿用模型原本的。
+  原本有 `long_context` 加價的模型，調價那段也要寫（不再加價就寫 `long_context = "same"`）
+- **覆寫以整個模型為單位**：自訂價目表裡寫了某個模型，內建的調價就不會套用到它，需要時請自己加上 `price_changes`。
+  用 `init-rates` 複製過整份價目表的人要特別留意
+- 沒有時間的紀錄算成無法解析的行，並在報表最後列出行數；例外是批次 API 的結果檔（用檔案的修改時間）。CSV 只有日期時當作那天中午（UTC）
+
+內建價目表已填入的調價（查價日期 2026-12-24，[官方價格頁](https://aistudio.google.com/docs/pricing)）：
+
+| 模型 | 生效日 | 調價 |
+|---|---|---|
+| `gemini-3.8-flash`、`gemini-3.6-flash` | 2027-01-01 | 全部加倍：輸入 1.50、輸出 7.50、快取讀取 0.15 |
+| Gemini 4（`gemini-4-*`） | 2027-01-12 | 快取寫入改為輸入價 × 1.25，其他不變 |
+
+Google 沒有寫明以哪個時區為準。如果實際上是照太平洋時間，生效時間會比這裡晚 8 小時，這段期間的金額會高估。
 
 ## 計算方式
 
 | | Claude Code | Codex | Gemini CLI |
 |---|---|---|---|
-| 一次請求 | `assistant` 行的 `message.usage` | `token_count` 事件的 `last_token_usage` | `type: "gemini"` 訊息的 `tokens` |
-| 重複紀錄 | `message.id` + `requestId` 跨檔去重，各欄取最大值 | 累計數字沒變的事件略過；同一份 session 的多個副本只讀一份 | 以訊息 `id` 合併（含 `$patch` 修改） |
+| 一次請求 | `assistant` 行的 `message.usage`；有 `iterations` 時逐次計（自動壓縮、顧問模型、拒答後改由其他模型回答） | `token_usage_record`（含壓縮請求）與 `token_count` 事件的 `last_token_usage`，同一次請求只算一次 | `type: "gemini"` 訊息的 `tokens` |
+| 重複紀錄 | `message.id` + `requestId` 跨檔去重，各欄取最大值 | 累計數字沒變的事件略過；分叉與子代理複製過來的歷史不再算一次；同一份 session 的多個副本只讀一份 | 以訊息 `id` 合併（含 `$patch` 修改） |
 | 輸入 | `input_tokens` | `input_tokens` − 快取讀取 − 快取寫入 | `input` + `tool` − `cached` |
-| 輸出／推理 | `output_tokens`（推理含在內，沒有拆開） | `output_tokens`（含推理）／`reasoning_output_tokens` | `output` + `thoughts`／`thoughts` |
+| 輸出／推理 | `output_tokens`（含推理）／`output_tokens_details.thinking_tokens` | `output_tokens`（含推理）／`reasoning_output_tokens` | `output` + `thoughts`／`thoughts` |
 | 快取寫入 | 5 分鐘、1 小時分開計；舊紀錄只有總數時算 5 分鐘 | `cache_write_input_tokens`（算 5 分鐘） | 無 |
 | 快取讀取 | `cache_read_input_tokens` | `cached_input_tokens` | `cached` |
 | 專案 | `cwd`；沒有時用 `projects/` 底下的資料夾名稱 | `cwd` | `tmp/` 底下的專案資料夾名稱 |
 | Session | `sessionId`（沒有時用檔名） | `session_meta` 的 `id` | `sessionId` |
 
+- **拒答**：Claude 還沒輸出就拒答的請求官方不收費，不計入
 - **推理 token** 是輸出的一部分：輸出裡屬於推理的部分改用 `reasoning` 價格（預設等於輸出價）
 - **長上下文**：單次請求的「輸入 + 快取寫入 + 快取讀取」超過門檻時，這筆請求**整筆**（含輸出）改用 `long_context` 費率；
   內建價目表照官方門檻：Claude Haiku 5.5 為 10 萬、OpenAI gpt 模型為 27.2 萬，其他模型用預設的 20 萬
 - **快取節省率**：因快取省下的金額 ÷ 完全不用快取時的金額
 - **日期**：每筆請求的時間依 `--utc-offset` 換成當地日期
 - **壞行**：看起來是用量紀錄、卻無法解析的行會略過並計數；與用量無關的行不檢查
-- **壞檔**：讀不到的檔、截斷或損毀的壓縮檔：讀得到的部分照算，並列出檔名與原因
+- **壞檔**：讀不到的檔、截斷或損毀的壓縮檔、解開後超過 8 GB 的壓縮檔：讀得到的部分照算，並列出檔名與原因。
+  解析行程被系統中止（例如記憶體不足）時自動重跑，只有真正造成問題的檔案會被略過
 - **解析快取**：每個檔案的解析結果以「路徑＋大小＋修改時間」記住，沒變的檔案下次直接沿用（只存數字與名稱，不存紀錄內容）；
   tokencost 版本不同時整份作廢
 - 只讀紀錄，不會修改或刪除任何紀錄檔
@@ -492,29 +604,43 @@ cache_read = 0.20
 
 ```jsonc
 {
-  "tool": "tokencost", "version": "2.1.0", "generated_at": "2026-12-13T09:07:01+00:00",
+  "tool": "tokencost", "version": "2.2.0", "schema_version": 1, "command": "report", "generated_at": "2026-12-24T12:01:50+00:00",
   "currency": "TWD", "rates_currency": "USD", "exchange_rate": 33.0,
-  "rates_sources": ["(內建預設費率表)"], "long_context_threshold": 200000, "utc_offset": "+08:00",
+  "rates_sources": ["(內建預設費率表)"], "rates_fingerprint": "6d038125f0b8763b", "long_context_threshold": 200000, "utc_offset": "+08:00",
   "filters": { "since": null, "until": null, "project": null, "model": null, "source": "all" },
-  "inputs": null,
+  "redacted": false, "inputs": null,
   "scan": {
     "files": 3, "files_by_source": { "claude": 2, "codex": 1 }, "requests": 5, "duplicates_merged": 3,
-    "bad_lines": 1, "bad_line_files": [ ... ], "file_errors": [], "unrecognized_files": [],
+    "undated": 0, "unmetered_compactions": 0, "bad_lines": 1, "bad_line_files": [ ... ], "file_errors": [], "unrecognized_files": [],
     "skipped_zst": [], "shadowed_copies": [], "elapsed_seconds": 0.005,
     "cache": { "enabled": true, "hits": 0, "misses": 3 }
   },
+  "gate": { "metric": "cost_total", "limit": 1.0, "actual": 16.137, "status": "exceeded",   // 沒有 --fail-over 時是 null
+            "allow_incomplete": false, "problems": [ ... ] },
   "group_by": ["model"],
   "rows": [ { "model": "gpt-6.2-sol", "requests": 2, "...": "（欄位同 CSV）" } ],
   "omitted_rows": 0,
   "total": { "requests": 5, "...": "..." },
   "savings_rate": 0.729086,
-  "unpriced_models": { "claude-future-9": 1 },
+  "unpriced_models": { "claude-future-9": 1 }, "unknown_tiers": {},
   "top_sessions": [ { "source": "codex", "session": "...", "project": "...", "models": { "gpt-6.2-sol": 2 },
                       "first_at": "...", "last_at": "...", "duration_seconds": 3600.0, "cost_total": 0.174 } ]
 }
 ```
 
-**CSV**：每列一個分組，不含合計列。欄位依序是分組欄位，再接：
+### JSON 的正式定義
+
+`report`、`compare`、`audit`、`watch`、`rates`、`doctor` 的 JSON 都有 `schema_version`，完整定義（JSON Schema 2020-12）用指令印出：
+
+```powershell
+tokencost schema report
+```
+
+新增欄位時版本不變，讀取的程式要忽略不認得的欄位；刪除、改名或改意思時版本加 1，並寫進[變更紀錄](CHANGELOG.md)。
+
+### CSV
+
+每列一個分組，不含合計列。欄位依序是分組欄位，再接：
 
 `requests`、`long_context_requests`、`unpriced_requests`、`input_tokens`、`output_tokens`、`reasoning_tokens`、
 `cache_write_5m_tokens`、`cache_write_1h_tokens`、`cache_read_tokens`、`cost_input`、`cost_output`、`cost_reasoning`、
@@ -522,6 +648,7 @@ cache_read = 0.20
 
 `output_tokens` 含推理；`cost_output` 不含推理（推理的金額在 `cost_reasoning`）。JSON 與 CSV 的專案欄都是完整路徑；
 金額只包含有費率的部分，要判斷是否完整請看 `unpriced_requests`。
+以 `=`、`+`、`-`、`@` 開頭的名稱前面會加上單引號，避免 Excel 把它當成公式執行。
 
 ## 架構
 
@@ -532,6 +659,7 @@ tokencost/
 ├── adapters/         解析器（Adapter）：每種紀錄格式一個
 │   ├── base.py       共同介面（sniff 偵測、parse 解析、find_logs 找檔）與取樣工具
 │   ├── claude.py     Claude Code
+│   ├── anthropic_usage.py  Anthropic 的 usage 物件（方案、推理、多次推論），claude 與 api 共用
 │   ├── codex.py      Codex（含副本去重）
 │   ├── gemini.py     Gemini CLI（JSONL 修改紀錄、舊版 JSON）
 │   ├── api.py        API 回應紀錄（Anthropic／OpenAI／DeepSeek／Gemini 用量欄位）
@@ -541,7 +669,8 @@ tokencost/
 ├── usage.py          正規化後的單次請求用量（Usage）與共用解析工具
 ├── scanner.py        平行解析（行程池，失敗時退回單一行程）＋跨檔去重＋快取
 ├── cache.py          解析結果快取（JSON，版本與檔案變動時自動作廢）
-├── rates.py          價目表：分層疊加、嚴格驗證、模型比對、計價、推理、快取節省、匯率
+├── output.py         寫檔：先寫暫存檔再整份換上去
+├── rates.py          價目表：分層疊加、嚴格驗證、模型比對、計價、計價方案、快取節省、匯率、指紋
 ├── report.py         套費率、篩選、時區切日、分組、排序、幣別換算、快取指標、session 統計
 ├── formatters.py     表格（中文寬度對齊）、JSON、CSV
 ├── html_report.py    離線 HTML 報表（內嵌 CSS／SVG／JS）
@@ -549,7 +678,11 @@ tokencost/
 ├── compare.py        並排比較：指標與差額、終端機表格、Markdown、JSON
 ├── html_compare.py   並排比較的 HTML 報表（燃燒曲線、分組長條）
 ├── audit.py          浪費與異常診斷：快取失效、Context 膨脹、疑似死循環、估算浪費與建議
-├── watch.py          即時監控：區塊與滾動視窗、預算與預估、刷新迴圈
+├── watch.py          即時監控：區塊與滾動視窗、預算與預估、通知、刷新迴圈
+├── gate.py           上限檢查（--fail-over）與資料完整性
+├── redact.py         把專案、session 與路徑換成代號
+├── schemas.py        各指令 JSON 輸出的正式定義
+├── doctor.py         健檢
 └── data/default_rates.toml   內建價目表
 ```
 
@@ -588,7 +721,10 @@ python -m pytest                 # 單元與整合測試（警告一律視為失
 python -m ruff check .           # lint
 python -m ruff format --check .  # 排版
 mypy                             # 型別檢查（strict）
-python benchmarks/bench.py       # 壓力測試（20 萬行模擬紀錄，跑完自動刪除），見 BENCHMARK.md
+python benchmarks/bench.py       # 速度測試（20 萬行模擬紀錄，跑完自動刪除），見 BENCHMARK.md
+python benchmarks/stress.py ledger      # 正確性壓測：用獨立寫的帳本逐組核對金額
+python benchmarks/stress.py concurrent  # 紀錄持續寫入時，多個 tokencost 同時執行
+python benchmarks/stress.py watch       # watch 長時間執行的記憶體
 python -m build                  # 建置 sdist 與 wheel（不應有任何警告）
 ```
 
@@ -597,12 +733,19 @@ python -m build                  # 建置 sdist 與 wheel（不應有任何警�
 以及每個指令的整合測試與錯誤輸入。
 
 GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 Ubuntu、Windows、macOS 與 Python 3.11–3.14 上跑 lint、
-型別檢查與測試，另外跑一次 zstandard 解壓方式的測試、10 萬行壓力測試（峰值記憶體不得超過 200 MB），以及打包（建置 sdist 與 wheel、檢查沒有警告、安裝 wheel 並執行指令）。
+型別檢查與測試，另外跑一次 zstandard 解壓方式的測試、10 萬行壓力測試（峰值記憶體不得超過 200 MB）、10 萬次請求的金額核對與同時執行測試，
+以及打包（建置 sdist 與 wheel、檢查沒有警告、安裝 wheel 並執行指令）。
 
 ## 已知限制
 
-- 只換算 token 費用；fast mode、Batch、`inference_geo`、Gemini 快取存放的每小時費用等沒有計入
-- 不支援依時段計價（DeepSeek 的離峰半價）或依日期生效的價格（例如 Gemini 預告的 2027 年調價）：內建價目表用單一價格，請自行調整
+- 算的是 **token 的公開牌價**，不等於帳單：網頁搜尋等工具費、Gemini 快取存放的每小時費用、折扣與稅沒有計入
+- 紀錄裡看不到的，金額會偏低：Codex 紀錄沒有寫是否用 Fast；OpenAI 指定地區處理的 10% 加價沒有記錄；
+  Claude Code 壓縮對話時不寫那次請求的用量（報表最後會提醒有幾次）；較舊的 Codex 偶爾漏寫某次請求的用量
+- 查不到官方價的模型（例如 `codex-auto-review`）顯示「未定價」，可以自己在價目表補上
+- Claude Haiku 5.5 一次請求包含多次推論時，是否超過長上下文門檻以合計判斷，可能高估
+- 不支援依時段計價（DeepSeek 的離峰半價）：內建價目表用尖峰價，請自行調整。依日期生效的價格有支援，見「[依日期生效的價格](#依日期生效的價格)」
+- Gemini CLI 與 Gemini API 的用量紀錄沒有快取寫入的 token 數，所以算不出 Gemini 4 自 2027-01-12 起的快取寫入加價，
+  金額會低估（沒命中快取的輸入，最多少算兩成）；另外記下快取寫入的紀錄（例如 CSV）會正確套用
 - Codex、Gemini 紀錄不分快取寫入的有效時間，一律以 5 分鐘那欄計價
 - Gemini CLI 的紀錄只有專案的雜湊資料夾名稱，沒有完整路徑
 - `audit` 的估算浪費是上限估計；死循環只能從 token 數判斷，看不到實際內容，難免有漏判或誤判

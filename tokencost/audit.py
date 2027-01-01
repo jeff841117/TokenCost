@@ -26,11 +26,11 @@ from itertools import pairwise
 from typing import Any
 
 from .compare import md_table
-from .formatters import basename, compact, display_width, duration, money, truncate_left
+from .formatters import basename, compact, display_width, duration, money, printable, truncate_left, unknown_tiers_list
 from .metrics import request_cost
 from .rates import RateTable
 from .report import Filters, iter_filtered
-from .usage import Usage
+from .usage import STANDARD, Usage
 
 CACHE_BREAK, CONTEXT_BLOAT, LOOP = "cache_break", "context_bloat", "loop"
 KINDS = (CACHE_BREAK, CONTEXT_BLOAT, LOOP)
@@ -93,6 +93,8 @@ class AuditResult:
     sessions: int = 0
     cost_total: float = 0.0
     unpriced_requests: int = 0
+    unpriced_models: dict[str, int] = field(default_factory=dict)
+    unknown_tiers: dict[tuple[str, str], int] = field(default_factory=dict)
     first_ts: float | None = None
     last_ts: float | None = None
     findings: list[Finding] = field(default_factory=list)
@@ -324,8 +326,12 @@ def audit(
         cost = pricer.cost(u)
         if cost is None:
             result.unpriced_requests += 1
+            result.unpriced_models[u.model] = result.unpriced_models.get(u.model, 0) + 1
         else:
             result.cost_total += cost
+            if u.tier != STANDARD:
+                for part in rates.unknown_tiers(u.model, u.tier, u.ts):
+                    result.unknown_tiers[u.model, part] = result.unknown_tiers.get((u.model, part), 0) + 1
         result.first_ts = u.ts if result.first_ts is None else min(result.first_ts, u.ts)
         result.last_ts = u.ts if result.last_ts is None else max(result.last_ts, u.ts)
     result.sessions = len(sessions)
@@ -422,6 +428,7 @@ def _grid(header: list[str], rows: list[list[str]], right: set[int]) -> list[str
     widths = [max(display_width(r[i]) for r in [header, *rows]) for i in range(len(header))]
 
     def fmt(r: list[str]) -> str:
+        r = [printable(c) for c in r]
         cells = [
             " " * (w - display_width(c)) + c if i in right else c + " " * (w - display_width(c))
             for i, (c, w) in enumerate(zip(r, widths, strict=True))
@@ -523,6 +530,8 @@ def audit_dict(result: AuditResult, meta: dict[str, Any], offset: timedelta) -> 
             "sessions": result.sessions,
             "cost_total": round(result.cost_total, 6),
             "unpriced_requests": result.unpriced_requests,
+            "unpriced_models": dict(sorted(result.unpriced_models.items())),
+            "unknown_tiers": unknown_tiers_list(result.unknown_tiers),
         },
         "summary": [
             {"kind": k, "label": KIND_LABELS[k], "findings": n, "requests": r, "waste": round(w, 6)}

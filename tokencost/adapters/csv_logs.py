@@ -15,9 +15,12 @@
 快取寫入 1 小時  cache_write_1h_tokens
 專案            project、workspace、cwd
 session         session_id、session、conversation_id
+計價方案        service_tier、tier、speed（例如 batch、flex、fast、fast+us；空白或 standard 是牌價）
 ==============  ================================================================
 
 只有日期、沒有時間（例如 ``2026-12-01``）時，當作那一天的中午（UTC）計，換時區時才不會跑到前一天。
+
+不是 UTF-8 的列（例如 Excel 存成 Big5）只影響那一列：用得到的欄位解不開時算壞行，其他列照算。
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from __future__ import annotations
 import csv
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 from ..usage import (
     PARSE_ERRORS,
@@ -35,9 +38,10 @@ from ..usage import (
     clamp_reasoning,
     parse_timestamp,
     text,
+    tier_name,
     token_count,
 )
-from ..zstd import open_lines
+from ..zstd import OVERSIZED, open_lines
 from .base import Adapter, Sample, guard, stem
 
 COLUMNS: dict[str, tuple[str, ...]] = {
@@ -52,8 +56,10 @@ COLUMNS: dict[str, tuple[str, ...]] = {
     "cache_write_1h": ("cachewrite1htokens",),
     "project": ("project", "workspace", "cwd"),
     "session": ("sessionid", "session", "conversationid"),
+    "tier": ("servicetier", "tier", "speed"),
 }
 TOKEN_COLUMNS = ("input", "prompt", "output", "cache_read", "cache_write_5m")
+UNDECODABLE = re.compile("[\udc80-\udcff]")  # surrogateescape 留下的、解不開的位元組
 DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -87,7 +93,10 @@ def _when(value: str) -> float:
 def csv_usage(row: list[str], cols: dict[str, int], project: str, session: str) -> Usage | None:
     def cell(field: str) -> str:
         i = cols.get(field)
-        return row[i].strip() if i is not None and i < len(row) else ""
+        value = row[i].strip() if i is not None and i < len(row) else ""
+        if UNDECODABLE.search(value):
+            raise ValueError("不是 UTF-8 編碼的文字")
+        return value
 
     def tokens(field: str) -> int:
         value = cell(field)
@@ -115,6 +124,7 @@ def csv_usage(row: list[str], cols: dict[str, int], project: str, session: str) 
         cw5,
         cw1h,
         cr,
+        tier_name(cell("tier")),
     )
 
 
@@ -136,9 +146,17 @@ class CsvAdapter(Adapter):
         res = FileResult(path, self.name)
         project = os.path.basename(os.path.dirname(os.path.abspath(path))) or UNKNOWN_PROJECT
         session = stem(path)
+
+        def decoded(lines: Iterable[bytes]) -> Iterator[str]:
+            for line in lines:
+                if line is OVERSIZED:
+                    res.bad_lines += 1  # 單行太長，略過
+                else:
+                    yield line.decode("utf-8-sig", "surrogateescape")
+
         try:
             with open_lines(path) as lines:
-                rows: Iterator[list[str]] = csv.reader(line.decode("utf-8-sig") for line in lines)
+                rows: Iterator[list[str]] = csv.reader(decoded(lines))
                 header = next(rows, None)
                 cols = map_columns(header or [])
                 if not _usable(cols):

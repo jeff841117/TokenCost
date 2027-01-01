@@ -96,6 +96,13 @@ def test_summarize() -> None:
     assert s.top_sessions[0][0] == "s1"
 
 
+def test_rounding_noise_does_not_become_a_huge_percentage() -> None:
+    a, b = summarize([], RT, label="A"), summarize([], RT, label="B")
+    a.totals.cache_savings, b.totals.cache_savings = -6.8e-19, 1.3
+    row = next(r for r in metric_rows(a, b) if r.key == "cache_savings")
+    assert (row.a, row.b, row.change) == (0.0, 1.3, None)
+
+
 def test_summarize_empty() -> None:
     s = summarize([], RT, label="空")
     assert (s.totals.requests, s.cost_per_minute, s.cost_per_request, s.span_seconds) == (0, None, None, 0)

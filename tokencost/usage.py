@@ -10,6 +10,7 @@ from typing import Any, NamedTuple
 
 UNKNOWN_MODEL = "(未知模型)"
 UNKNOWN_PROJECT = "(未知專案)"
+STANDARD = "standard"
 
 
 class Usage(NamedTuple):
@@ -18,6 +19,8 @@ class Usage(NamedTuple):
     - ``input``：沒有命中快取、也不是快取寫入的輸入
     - ``output``：全部輸出，**包含**推理（thinking）token
     - ``reasoning``：``output`` 裡屬於推理的部分（紀錄沒有分開記時為 0）
+    - ``tier``：計價方案。``standard`` 是牌價；其他例如 ``batch``、``flex``、``fast``、``us``（指定美國區），
+      同時適用時用 ``+`` 接起來（``fast+us``）。倍率寫在費率表的 ``service_tiers``
     """
 
     key: str | None  # 跨檔去重用的識別碼；None 表示不需要去重
@@ -32,6 +35,7 @@ class Usage(NamedTuple):
     cache_write_5m: int
     cache_write_1h: int
     cache_read: int
+    tier: str = STANDARD
 
     @property
     def total_input(self) -> int:
@@ -48,6 +52,7 @@ def merge_max(a: Usage, b: Usage) -> Usage:
         cache_write_5m=max(a.cache_write_5m, b.cache_write_5m),
         cache_write_1h=max(a.cache_write_1h, b.cache_write_1h),
         cache_read=max(a.cache_read, b.cache_read),
+        tier=a.tier if a.tier != STANDARD else b.tier,
     )
 
 
@@ -60,6 +65,13 @@ class FileResult:
     duplicates: int = 0
     error: str | None = None
     unrecognized: bool = False  # 自動偵測認不出格式
+    # Codex：這個檔案的 session，以及它從哪個 session 分叉出來（分叉時會複製一份歷史，彙整時要去重）
+    session_id: str | None = None
+    parent_id: str | None = None
+    # 有發生、但紀錄沒有留下用量的請求（目前只有 Claude Code 的對話壓縮）：事件的識別碼，用來跨檔去重
+    unmetered: list[str] = field(default_factory=list)
+    # 紀錄沒有時間、改用檔案修改時間的筆數（批次 API 的結果檔）
+    undated: int = 0
 
 
 # ---------------------------------------------------------------- 共用解析工具
@@ -81,6 +93,20 @@ def loads_line(line: bytes) -> Any:
 def text(value: str) -> str:
     """共用同一份字串物件（同一個專案、模型、session 名稱只存一份，大量紀錄時省記憶體）。"""
     return sys.intern(value)
+
+
+# 各家用來表示「標準方案」的名稱：都照牌價計
+_STANDARD_NAMES = frozenset(("", STANDARD, "default", "auto", "scale", "on_demand", "global", "not_available"))
+
+
+def tier_name(*parts: object) -> str:
+    """把各種方案名稱整理成統一寫法：小寫、去掉標準方案、多個方案依字母排序後用 + 接起來。"""
+    names: set[str] = set()
+    for part in parts:
+        if isinstance(part, str):
+            names.update(n.strip() for n in part.lower().split("+"))
+    names -= _STANDARD_NAMES
+    return text("+".join(sorted(names))) if names else STANDARD
 
 
 def parse_timestamp(value: object) -> float:
@@ -120,6 +146,8 @@ def token_count(value: object) -> int:
     if not isinstance(value, (int, float, str)):
         raise TypeError("token 數型別錯誤")
     n = int(value.replace(",", "").strip()) if isinstance(value, str) else int(value)
+    if isinstance(value, float) and n != value:
+        raise ValueError("token 數不是整數")
     if n < 0:
         raise ValueError("token 數不可為負")
     if n > MAX_TOKENS:

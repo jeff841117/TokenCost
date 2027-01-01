@@ -9,7 +9,8 @@ Codex 的封存紀錄（尤其是 ``.jsonl.zst``）與舊的 Claude Code session
 - 格式：JSON（不用 pickle，讀取快取不會執行任何程式碼）；tokencost 版本不同時整份作廢
 - 快取檔壞掉、版本不符、讀不到時一律當作沒有快取，重新解析
 - 讀檔失敗的結果不快取（可能只是暫時讀不到）；檔案已不存在的項目會在存檔時清掉
-- 只存統計需要的數字與名稱，不存紀錄內容
+- 只存統計需要的數字與名稱（含專案路徑），不存紀錄內容
+- 好幾個 tokencost 同時執行時各自寫暫存檔再原子替換，後寫的蓋掉先寫的：最多是少沿用一些結果，不會壞掉
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,7 +30,9 @@ from .usage import FileResult, Usage, text
 
 CACHE_ENV = "TOKENCOST_CACHE_DIR"
 CACHE_FILE = "parse-cache.json"
-SCHEMA = 2
+SCHEMA = 3
+TMP_PREFIX, TMP_SUFFIX = ".parse-cache-", ".tmp"
+TMP_MAX_AGE = 3600.0  # 寫到一半就被中止的暫存檔，超過一小時就清掉
 
 
 def default_cache_dir() -> Path:
@@ -66,12 +70,19 @@ def _encode(result: FileResult) -> dict[str, Any]:
             i = table[s] = len(table)
         return i
 
-    rows = [(r.key, ref(r.source), r.ts, ref(r.project), ref(r.model), ref(r.session), *r[6:]) for r in result.records]
+    rows = [
+        (r.key, ref(r.source), r.ts, ref(r.project), ref(r.model), ref(r.session), *r[6:12], ref(r.tier))
+        for r in result.records
+    ]
     return {
         "source": result.source,
         "bad_lines": result.bad_lines,
         "duplicates": result.duplicates,
         "unrecognized": result.unrecognized,
+        "session_id": result.session_id,
+        "parent_id": result.parent_id,
+        "unmetered": result.unmetered,
+        "undated": result.undated,
         "strings": list(table),
         "records": rows,
     }
@@ -80,8 +91,8 @@ def _encode(result: FileResult) -> dict[str, Any]:
 def _decode(path: str, data: dict[str, Any]) -> FileResult:
     strings = [text(s) for s in data["strings"]]
     records = [
-        Usage(key, strings[src], ts, strings[project], strings[model], strings[session], *numbers)
-        for key, src, ts, project, model, session, *numbers in data["records"]
+        Usage(key, strings[src], ts, strings[proj], strings[model], strings[sess], a, b, c, d, e, f, strings[tier])
+        for key, src, ts, proj, model, sess, a, b, c, d, e, f, tier in data["records"]
     ]
     return FileResult(
         path,
@@ -90,6 +101,10 @@ def _decode(path: str, data: dict[str, Any]) -> FileResult:
         bad_lines=data["bad_lines"],
         duplicates=data["duplicates"],
         unrecognized=data["unrecognized"],
+        session_id=data["session_id"],
+        parent_id=data["parent_id"],
+        unmetered=data["unmetered"],
+        undated=data["undated"],
     )
 
 
@@ -112,7 +127,7 @@ class ParseCache:
         cache = cls(path)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return cache  # 沒有快取或快取壞掉：重新解析
         if (
             isinstance(data, dict)
@@ -134,12 +149,12 @@ class ParseCache:
         self.seen.add(key)
         entry = self.entries.get(key)
         stamp = _stamp(path)
-        if entry is None or stamp is None or [entry.get("size"), entry.get("mtime_ns")] != list(stamp):
+        if not isinstance(entry, dict) or stamp is None or [entry.get("size"), entry.get("mtime_ns")] != list(stamp):
             self.misses += 1
             return None
         try:
             result: FileResult = entry["parsed"] if "parsed" in entry else _decode(path, entry["result"])
-        except (KeyError, TypeError, ValueError, IndexError):
+        except (KeyError, TypeError, ValueError, IndexError, AttributeError):
             self.misses += 1
             return None
         # 解碼完就丟掉原始的 JSON 資料，記憶體裡只留一份；之後要存檔時再編碼
@@ -172,7 +187,8 @@ class ParseCache:
         tmp: str | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=".parse-cache-", suffix=".tmp", dir=self.path.parent)
+            _remove_leftovers(self.path.parent)
+            fd, tmp = tempfile.mkstemp(prefix=TMP_PREFIX, suffix=TMP_SUFFIX, dir=self.path.parent)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(f'{{"schema":{SCHEMA},"version":{json.dumps(__version__)},"entries":{{')
                 for i, (key, entry) in enumerate(self.entries.items()):
@@ -187,12 +203,56 @@ class ParseCache:
                 fh.write("}}")
             os.replace(tmp, self.path)
             self.dirty = False
-        except OSError:
+        except BaseException as e:
             if tmp is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
+            if not isinstance(e, OSError):  # 例如 Ctrl+C：清掉暫存檔再往外丟
+                raise
+
+
+def _remove_leftovers(directory: Path) -> int:
+    """清掉以前寫到一半就被中止的暫存檔。別的 tokencost 正在寫的檔案很新，不會動到。"""
+    removed = 0
+    for tmp in directory.glob(f"{TMP_PREFIX}*{TMP_SUFFIX}"):
+        with contextlib.suppress(OSError):
+            if time.time() - tmp.stat().st_mtime > TMP_MAX_AGE:
+                tmp.unlink()
+                removed += 1
+    return removed
 
 
 def stamp(path: str) -> tuple[int, int] | None:
     """檔案的（大小, 修改時間）；讀不到時回傳 None。"""
     return _stamp(path)
+
+
+@dataclass(frozen=True)
+class CacheInfo:
+    path: Path
+    size: int  # 位元組；沒有快取時為 0
+    files: int  # 存了幾個紀錄檔的解析結果
+    usable: bool  # 這個版本能不能沿用
+
+
+def cache_info(directory: Path | None = None) -> CacheInfo:
+    cache = ParseCache.open(directory)
+    assert cache.path is not None
+    try:
+        size = cache.path.stat().st_size
+    except OSError:
+        size = 0
+    return CacheInfo(cache.path, size, len(cache.entries), bool(cache.entries))
+
+
+def clear_cache(directory: Path | None = None) -> int:
+    """刪掉快取檔與殘留的暫存檔，回傳刪了幾個檔案。只刪 tokencost 自己產生的檔名，資料夾留著。"""
+    folder = directory or default_cache_dir()
+    removed = 0
+    for path in [folder / CACHE_FILE, *folder.glob(f"{TMP_PREFIX}*{TMP_SUFFIX}")]:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        removed += 1
+    return removed

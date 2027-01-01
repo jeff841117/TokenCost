@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ..usage import PARSE_ERRORS, FileResult, loads_line
-from ..zstd import ZstdError, open_blocks, read_whole
+from ..zstd import ZstdError, is_zst, open_blocks, read_whole
 
 SNIFF_BYTES = 256 * 1024
 SNIFF_LINES = 40
@@ -58,7 +58,7 @@ def file_kind(path: str) -> str:
 
 
 def _read_head(path: str) -> tuple[bytes, bool]:
-    if not path.endswith(".zst"):
+    if not is_zst(path):
         with open(path, "rb") as fh:
             data = fh.read(SNIFF_BYTES + 1)
         return data[:SNIFF_BYTES], len(data) <= SNIFF_BYTES
@@ -131,6 +131,13 @@ def file_size(path: str) -> int:
         return os.path.getsize(path)
     except OSError:
         return 0
+
+
+def file_mtime(path: str) -> float | None:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
 
 
 def stem(path: str) -> str:

@@ -13,7 +13,8 @@ tokencost doctor
 ```
 
 `doctor` 檢查費率表、各工具的紀錄資料夾、壓縮檔能不能讀、快取能不能寫、能不能開子行程。
-有 `[錯誤]` 時結束代碼為 1，要先處理，否則金額會不準；`[注意]` 不影響這次統計。排程機器上建議每次升級後跑一次。
+有 `[錯誤]` 時結束代碼為 1，要先處理，否則金額會不準。`[注意]` 不會讓結束代碼變成 1，但提到價目表的會影響金額，請照箭頭後面的說明處理。
+排程機器上建議每次升級後跑一次。
 
 TokenCost 只讀紀錄檔，不連網，也不會修改紀錄。會寫入的只有：指定的輸出檔、解析快取、`init-rates` 產生的費率表。
 
@@ -22,15 +23,31 @@ TokenCost 只讀紀錄檔，不連網，也不會修改紀錄。會寫入的只�
 | 代碼 | 意思 | 排程與 CI 該怎麼做 |
 |---|---|---|
 | 0 | 成功；有設上限時表示沒有超過 | 繼續 |
-| 1 | 執行失敗：找不到紀錄、寫不進輸出檔、內部錯誤 | 看標準錯誤，通知維護者 |
+| 1 | 執行失敗：找不到紀錄（`watch` 除外）、寫不進輸出檔、內部錯誤 | 看標準錯誤，通知維護者 |
 | 2 | 參數或費率表有問題 | 修設定；重試沒有用 |
 | 3 | 超過上限（`--fail-over`，或 `watch --once` 的 `--budget`） | 通知負責花費的人 |
 | 4 | 沒有超過上限，但資料不完整，不能當作通過 | 看標準錯誤列出的原因 |
 | 130 | 被 Ctrl+C 中斷 | — |
 
-代碼 4 的原因會逐項列出：模型沒有費率、計價方案沒有倍率、檔案讀不到、有壞行、認不出格式、壓縮檔沒有解壓方式。
+代碼 4 的原因會逐項列出（檔案的問題會舉一個例子）：模型沒有費率、計價方案沒有倍率、檔案讀不到、資料夾列不出內容（沒有權限或路徑太長）、有壞行、
+認不出格式或有模型回覆卻找不到用量（可能是工具改了紀錄格式）、壓縮檔沒有解壓方式。
 這些情況算出來的金額都偏低，所以不算通過。確定可以接受時加 `--allow-incomplete`，這時只看金額。
 已經超過上限時一律是 3，不管資料完不完整。
+
+- 偶爾出現一次、下次就恢復，通常是紀錄剛好寫到一半，不用處理
+- 程式當掉留下的半行紀錄不會自己恢復，要等那個檔案離開統計範圍（`--since` 之前，或 `watch` 往回看的時間以外）；看過檔案、確定沒有影響時可以先加 `--allow-incomplete`
+- 「找不到用量」要整個檔案一筆用量都讀不到才會檢查，而且主要看開頭 40 行。同一個檔案後半段才改格式的，查不出來
+
+`watch --once --budget` 用同樣的規則，另外有三點不同：
+
+- 一個紀錄檔都找不到（例如排程用錯帳號）也是 4，不是 1
+- 剛好用完預算就算超過（3）；`--fail-over` 則是剛好等於上限算通過
+- 只看最近動過的檔案（區塊模式往回 24 小時或 4 個視窗，取較長的；滾動模式就是視窗長度），更舊的 `.zst` 不影響結果
+
+沒有設 `--budget` 時沒有東西要判斷，一律是 0。
+
+有加 `--since` 時，確定在起始日之前就沒再動過的檔案不影響這段期間的金額，它們的壞行、讀取失敗與認不出格式不會讓結果變成 4。
+三種例外不管多舊都算資料不完整：讀不到修改時間的檔案、沒有解壓方式的 `.zst`、列不出內容的資料夾。
 
 ## 3. 每日排程
 
@@ -60,6 +77,12 @@ Register-ScheduledTask -TaskName "TokenCost 每日報表" -Trigger (New-Schedule
 要用**產生紀錄的那個帳號**執行，否則會找不到 `~/.claude` 與 `~/.codex`。
 
 ### Linux、macOS（cron）
+
+先建立放報表的資料夾。沒有這個資料夾時，下面那一行什麼都不會執行，也不會留下紀錄：
+
+```bash
+mkdir -p ~/tokencost
+```
 
 ```bash
 0 9 * * * d=$(date -d yesterday +\%F) && ~/.local/bin/tokencost report --since "$d" --until "$d" --format json -o ~/tokencost/"$d".json --fail-over 50 2>> ~/tokencost/cron.log || echo "$d 需要處理" >> ~/tokencost/alerts.log
@@ -98,11 +121,12 @@ Register-ScheduledTask -TaskName "TokenCost 每日報表" -Trigger (New-Schedule
 ## 5. 超過預算時通知
 
 ```powershell
-tokencost watch --budget 20 --on-alert "powershell -NoProfile -File C:\Tools\notify.ps1"
+tokencost watch --budget 20 --on-alert "powershell -NoProfile -ExecutionPolicy Bypass -File C:\Tools\notify.ps1"
 ```
 
 達到警告門檻（`--warn`，預設 80%）與超過預算時各執行一次。花費要降到門檻的 90% 以下（例如進入新的區塊）才會再次通知，
-在門檻附近來回不會重複。指令失敗時下一次更新會再試；超過 30 秒沒有結束就算失敗。
+在門檻附近來回不會重複。指令失敗（結束代碼不是 0）時下一次更新會再試；超過 30 秒沒有結束就算失敗。
+通知指令自己的輸出不會顯示，看到「通知指令執行失敗」時，先在終端機單獨執行一次那個指令，才看得到原因。
 
 指令可以讀這些環境變數：
 
@@ -117,17 +141,31 @@ tokencost watch --budget 20 --on-alert "powershell -NoProfile -File C:\Tools\not
 `notify.ps1` 的例子（送到自己的 webhook；要寫中文時請存成「UTF-8（含 BOM）」）：
 
 ```powershell
+$ErrorActionPreference = 'Stop'
 $text = "TokenCost ${env:TOKENCOST_LEVEL}: $env:TOKENCOST_COST / $env:TOKENCOST_BUDGET $env:TOKENCOST_CURRENCY"
 $body = [Text.Encoding]::UTF8.GetBytes((@{ text = $text } | ConvertTo-Json))
 Invoke-RestMethod -Method Post -Uri $env:MY_WEBHOOK_URL -ContentType "application/json; charset=utf-8" -Body $body
 ```
 
-不想讓 `watch` 一直開著時，用排程每隔幾分鐘執行 `tokencost watch --once --budget 20`，看結束代碼是不是 3；
-要拿數字就加 `--format json`。
+第一行不能省略：沒有它的話，webhook 連不上時 PowerShell 仍然回報成功，`watch` 就不會再試。
+
+不想讓 `watch` 一直開著時，用排程每隔幾分鐘執行 `tokencost watch --once --budget 20`，看結束代碼：3 是超過預算；
+4 是讀不到完整的資料，不能當作沒超過。要拿數字就加 `--format json`，`problems` 是資料不完整的原因。
+
+PowerShell 會依主控台編碼轉碼指令的輸出，JSON 裡有中文（專案路徑、`problems`）時常常解析失敗。接管線之前先執行：
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+```
+
+或是用 `report --output` 存檔，再用 `Get-Content 檔案 -Raw -Encoding UTF8 | ConvertFrom-Json` 讀。
 
 ## 6. 多人、多台機器彙整
 
 - **要正確去重就要彙整原始紀錄**：把每台機器的紀錄資料夾複製到同一處，用 `--input` 一起算。同一次請求出現在好幾份檔案時只算一次
+- 只要複製放紀錄的子資料夾，登入資料與設定不要跟著複製：`.claude/projects`、`.codex/sessions`、`.codex/archived_sessions`、`.gemini/tmp`。
+  外層的 `.claude`、`.codex`、`.gemini` 保留原本的名稱，TokenCost 才分得出哪些是紀錄、哪些是工具的其他檔案
+- 每台機器各用一個 `--input`：其中一台沒有任何紀錄檔（例如同步失敗）時會提醒。這只是提醒，結束代碼不變
 - **只彙整 JSON 結果**比較省空間，但跨機器重複的紀錄（例如同步過的資料夾）會被重複加總。彙整前確認每份 JSON 的
   `rates_fingerprint`、`currency`、`utc_offset` 相同，否則是用不同的價格或切日方式算出來的
 - 紀錄檔含有完整的對話內容；只需要金額時，請在各自的機器上算好，再用 `--redact` 輸出
@@ -167,12 +205,18 @@ tokencost rates
 ## 10. 升級與回復
 
 ```powershell
-uv tool upgrade tokencost
+uv tool install --force git+https://github.com/jeff841117/TokenCost
 ```
 
+- 用 pipx 裝的改用 `pipx install --force git+https://github.com/jeff841117/TokenCost`
+- 安裝時網址後面有版本標籤（例如 `@v2.1.0`）的，`uv tool upgrade tokencost` 只會顯示「Nothing to upgrade」，不會換成新版；
+  沒有標籤的才能用。升級後用 `tokencost --version` 確認
+- `pipx upgrade` 遇到有標籤的安裝，可能建議執行 `pipx install --force tokencost`，不要照做：那會換成 PyPI 上不相關的套件
 - 升級後第一次執行會重新解析全部紀錄（舊版的快取作廢），之後恢復正常速度
-- 回到舊版：`uv tool install --force git+https://github.com/jeff841117/TokenCost@v2.1.0`。舊版不認得 `service_tiers`、`price_changes`、`prices_checked`，
-  自訂費率表用了這些設定時會拒絕執行，要先刪掉那幾行
+- 回到舊版：`uv tool install --force git+https://github.com/jeff841117/TokenCost@07970f4`（2.2.0 之前主分支的最後一版；
+  不要用標籤 `v2.1.0`，它的長上下文門檻是錯的）。舊版的 Gemini 價格從 2027-01-01 起會過時，也不認得 `service_tiers`、`price_changes`、`prices_checked`，
+  自訂費率表用了這些設定時會拒絕執行：刪掉 `service_tiers`、`prices_checked` 那幾行，以及每一段 `[[models."…".price_changes]]`
+  （從這個標題到下一個標題之前，整段都要刪）。整份都是 2.2.0 的 `init-rates` 產生的，直接把檔案改名就好
 - 要備份的只有 `~/.tokencost/rates.toml`。快取可以隨時刪除：`tokencost cache --clear`
 
 ## 11. 容量

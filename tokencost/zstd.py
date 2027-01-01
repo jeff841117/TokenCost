@@ -35,6 +35,12 @@ from typing import IO, Any
 
 BACKEND_ENV = "TOKENCOST_ZSTD"
 BACKENDS = ("stdlib", "zstandard", "cli")
+# uv 與 pipx 把 tokencost 裝在獨立的環境裡，在外面執行 pip install zstandard 沒有用
+HOW_TO_ENABLE = (
+    "安裝 zstd 命令列工具，或改用 Python 3.14 以上，或把 zstandard 裝進 tokencost 的環境——"
+    'uv：uv tool install --force "tokencost[zst] @ git+https://github.com/jeff841117/TokenCost"；'
+    "pipx：pipx inject tokencost zstandard；用 pip 安裝的：pip install zstandard"
+)
 _CHUNK = 1 << 20
 # 單一壓縮檔解開後最多讀多少。實際的紀錄檔最大也只有幾百 MB；超過這個數字多半是壞檔或惡意檔案
 MAX_DECOMPRESSED_BYTES = 8 * 1024**3

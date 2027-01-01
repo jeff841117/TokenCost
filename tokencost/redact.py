@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 from .discovery import Discovery
 from .scanner import ScanResult
-from .usage import UNKNOWN_PROJECT, Usage
+from .usage import EXTRA_MARK, UNKNOWN_PROJECT, Usage
 
 KEY_ENV = "TOKENCOST_REDACT_KEY"
 HIDDEN = "(已遮蔽)"
@@ -47,16 +47,21 @@ class Redactor:
 
     def usage(self, u: Usage) -> Usage:
         project = u.project if u.project == UNKNOWN_PROJECT else self.alias("project", u.project)
-        return u._replace(key=None, project=project, session=self.alias("session", u.session))
+        # 去重已經做完，識別碼只留下「是不是同一則回應附帶的用量」
+        key = EXTRA_MARK if u.is_extra else None
+        return u._replace(key=key, project=project, session=self.alias("session", u.session))
 
     def scan(self, result: ScanResult) -> ScanResult:
         result.usages = [self.usage(u) for u in result.usages]
         result.bad_line_files = [(self.file(p), n) for p, n in result.bad_line_files]
         result.file_errors = [(self.file(p), HIDDEN_ERROR) for p, _ in result.file_errors]
         result.unrecognized = [self.file(p) for p in result.unrecognized]
+        result.harmless = {self.file(p) for p in result.harmless}
         return result
 
     def discovery(self, found: Discovery) -> Discovery:
         found.skipped_zst = [self.file(p) for p in found.skipped_zst]
         found.shadowed = [self.file(p) for p in found.shadowed]
+        found.unreadable = [(self.file(p), HIDDEN_ERROR) for p, _ in found.unreadable]
+        found.without_logs = [self.file(p) for p in found.without_logs]
         return found

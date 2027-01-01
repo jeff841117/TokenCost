@@ -57,7 +57,8 @@ tokencost = ["py.typed"]
 testpaths = ["tests"]
 # -p no:anyio：本專案不用 anyio；有些環境全域裝了舊版 anyio，它的 pytest 外掛在新版 pytest 會發出
 # 棄用警告，而這裡把所有警告都當成錯誤，所以停用這個用不到的外掛。
-addopts = "-ra --strict-markers --strict-config -p no:anyio"
+# -p no:asyncio：同樣的原因，全域裝了 pytest-asyncio 時，整套測試會在開始前就中止。
+addopts = "-ra --strict-markers --strict-config -p no:anyio -p no:asyncio"
 filterwarnings = ["error"]
 
 [tool.ruff]

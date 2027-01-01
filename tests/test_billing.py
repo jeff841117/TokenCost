@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.conftest import TEST_RATES_TOML, Writer, codex_event, codex_tc, codex_turn
+from tests.conftest import TEST_RATES_TOML, Runner, Writer, codex_event, codex_tc, codex_turn
 from tokencost.adapters import parse_job
 from tokencost.adapters.anthropic_usage import anthropic_parts
 from tokencost.rates import RatesError, RateTable, bundled_layer, resolve_rates
@@ -265,6 +265,34 @@ def test_server_side_compaction_and_advisor_are_billed_separately(write: Writer)
     assert got == [("m-advisor", 300, 30, "standard"), ("m-exact", 5, 6, "fast"), ("m-exact", 1000, 100, "fast")]
 
 
+def test_extra_usage_in_a_reply_is_not_a_cache_break(run: Runner, write: Writer, rates_file: Path) -> None:
+    """顧問模型與自動壓縮的用量沒有命中快取，但它們不是對話的下一個回合；真正的快取失效照樣要抓到。"""
+    extra = [
+        {"type": "compaction", "input_tokens": 60_000, "output_tokens": 900},
+        {"type": "advisor_message", "model": "m-exact", "input_tokens": 60_000, "output_tokens": 800},
+        {"type": "message", "input_tokens": 10, "output_tokens": 500},
+    ]
+    turns: list[dict[str, Any]] = [
+        {"cache_creation_input_tokens": 50_000},
+        {"cache_read_input_tokens": 50_000, "iterations": extra},
+        {"cache_read_input_tokens": 50_000, "iterations": extra},
+        {"cache_read_input_tokens": 50_000, "iterations": extra},
+    ]
+
+    def breaks(*args: str) -> list[int]:
+        lines = [
+            claude_message(anthropic_block(out=500 + i, **turn), id=f"msg_{i}").replace("T00:00:", f"T00:0{i}:")
+            for i, turn in enumerate(turns)
+        ]
+        folder = write("logs/a.jsonl", lines).parent
+        found = run("audit", str(folder), "--rates", str(rates_file), "--format", "json", *args).json()["findings"]
+        return [f["previous_cache_tokens"] for f in found if f["kind"] == "cache_break"]
+
+    assert breaks() == breaks("--redact") == []
+    turns.append({"inp": 50_000, "iterations": extra})
+    assert breaks() == breaks("--redact") == [50_000]
+
+
 def test_single_iteration_is_not_counted_twice() -> None:
     block = anthropic_block(iterations=[{"type": "message", "input_tokens": 10, "output_tokens": 20}])
     assert [p.tokens.output for p in anthropic_parts({}, block)] == [20]
@@ -512,20 +540,52 @@ def test_bundled_table_is_dated_and_goes_stale_after_ninety_days() -> None:
 
 @pytest.mark.parametrize(
     ("model", "tier", "expected"),
-    [  # 每百萬輸入 token 的官方價（2026-12-24 查）；都在長上下文門檻以下
+    [  # 每百萬輸入 token 的官方價（2027-01-01 查）；都在長上下文門檻以下
         ("claude-opus-5-5", "standard", 4.0),
         ("claude-opus-5-5", "fast", 8.0),
         ("claude-opus-5-6", "batch", 2.0),
         ("claude-opus-5-6", "us", 4.4),
+        ("claude-opus-4-8", "fast", 10.0),  # 2026-11-30 移除，之前的用量仍要算得對
+        ("claude-opus-4-7", "fast", 30.0),  # 2026-07-24 移除
+        ("claude-opus-4-6", "fast", 30.0),  # 2026-06-29 移除
+        ("claude-opus-4-7", "fast+us", 33.0),
         ("claude-sonnet-5-6", "standard", 2.0),
         ("claude-haiku-4-5-20251001", "standard", 1.0),
         ("gpt-6.2-sol", "standard", 2.0),
         ("gpt-6.2-sol", "priority", 4.0),
         ("gpt-6.2-sol", "batch", 1.0),
+        ("gpt-6.1-sol", "ultrafast", 12.0),
+        ("gpt-6-astra", "ultrafast", 60.0),
+        ("gpt-5.3-codex", "fast", 3.5),
+        ("gpt-5.3-codex", "priority", 3.5),
+        ("gpt-4o-2024-05-13", "priority", 8.75),
     ],
 )
 def test_bundled_prices_match_the_published_ones(model: str, tier: str, expected: float) -> None:
     assert cost(bundled(), usage(model, tier, inp=10_000)) * 100 == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("model", "standard", "batch"),
+    [  # 每百萬快取讀取 token 的官方價；Batch 表的快取欄是「-」，也就是和批次的輸入同價
+        ("gpt-4.1", 0.50, 1.00),
+        ("gpt-4.1-mini", 0.10, 0.20),
+        ("gpt-4o", 1.25, 1.25),
+        ("gpt-4o-mini", 0.075, 0.075),
+        ("gpt-5.2", 0.175, 0.0875),  # 之後的模型在 Batch 也有快取折扣
+    ],
+)
+def test_batch_cache_discount_of_older_gpt_models(model: str, standard: float, batch: float) -> None:
+    for tier, expected in ((STANDARD, standard), ("batch", batch)):
+        assert cost(bundled(), usage(model, tier, inp=0, cr=10_000)) * 100 == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(("model", "promo", "usual"), [("gpt-6.2-astra", 24.0, 48.0), ("gpt-6.2-sol", 6.0, 12.0)])
+def test_ultrafast_promotion_ends_in_march_pacific_time(model: str, promo: float, usual: float) -> None:
+    end = datetime(2027, 3, 1, 8, tzinfo=UTC).timestamp()  # 太平洋時間 3 月 1 日 00:00
+    for ts, expected in ((end - 1, promo), (end, usual)):
+        assert cost(bundled(), usage(model, "ultrafast", inp=10_000, ts=ts)) * 100 == pytest.approx(expected)
+        assert cost(bundled(), usage(model, "fast", inp=10_000, ts=ts)) * 100 == pytest.approx(promo * 2 / 3)
 
 
 def test_fingerprint_changes_only_when_prices_change(tmp_path: Path) -> None:

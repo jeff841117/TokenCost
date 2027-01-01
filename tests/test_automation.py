@@ -16,12 +16,10 @@ from typing import Any
 
 import pytest
 
-from tests.conftest import SAMPLE_LOGS, Writer, claude_line
-from tests.test_cli import Run, Runner
-from tokencost import cli
+from tests.conftest import SAMPLE_LOGS, Runner, Writer, claude_line
 from tokencost import zstd as zstd_mod
 from tokencost.gate import Gate
-from tokencost.rates import RateTable
+from tokencost.rates import PRICE_FIELDS, RateTable, bundled_layer, user_rates_path
 from tokencost.schemas import SCHEMA_VERSION, SCHEMAS
 from tokencost.usage import Usage
 from tokencost.watch import OK, OVER, WARN, Alerter, compute_status, run_alert
@@ -30,16 +28,6 @@ jsonschema = pytest.importorskip("jsonschema")
 
 CLAUDE_DIR, CODEX_DIR = str(SAMPLE_LOGS / "claude"), str(SAMPLE_LOGS / "codex")
 SAMPLES = ("--claude-dir", CLAUDE_DIR, "--codex-dir", CODEX_DIR)
-
-
-@pytest.fixture
-def run(capsys: pytest.CaptureFixture[str]) -> Runner:
-    def _run(*args: str) -> Run:
-        code = cli.main(list(args))
-        captured = capsys.readouterr()
-        return Run(code, captured.out, captured.err)
-
-    return _run
 
 
 @pytest.fixture
@@ -191,7 +179,15 @@ def test_empty_files_do_not_make_the_data_incomplete(run: Runner, logs: Path, ra
 def test_compare_limit_without_a_baseline_cannot_pass(run: Runner, logs: Path, rates_file: Path, write: Writer) -> None:
     free = write("free/a.jsonl", [claude_line(inp=0, out=0, cw5=0, cw1h=0, cr=0)]).parent
     args = ("compare", str(free), str(logs / "side1"), "--rates", str(rates_file), "-q", "--fail-over", "10")
-    assert run(*args).code == 4
+    for bad in (False, True):
+        if bad:
+            (logs / "side1" / "other.jsonl").write_bytes(b"what is this")
+        out = run(*args)
+        assert out.code == 4
+        assert "A 的金額是 0，算不出增減百分比" in out.err
+        assert ("資料不完整" in out.err) is bad
+        assert "--allow-incomplete" not in out.err  # 加了也算不出來，不要那樣建議
+    assert run(*args, "--allow-incomplete").code == 4
 
 
 def test_audit_limit(run: Runner, sample_rates: Path) -> None:
@@ -405,6 +401,42 @@ def test_old_price_list_is_reported(run: Runner, logs: Path, tmp_path: Path) -> 
     doctor = run("doctor", "--rates", str(rates), *SAMPLES)
     assert doctor.code == 0
     assert "[注意]" in doctor.out
+
+
+def full_copy(factor: float = 1, day: str = "") -> str:
+    """像 2.1.0 的 init-rates 那樣，把每個模型照當時（2026-12-17）的價格寫出來；那時候還沒有查價日期。"""
+    when = datetime(2026, 12, 17, tzinfo=UTC).timestamp()
+    lines = [day]
+    for m in bundled_layer().models:
+        lines.append(f'[models."{m.pattern}"]')
+        lines += [f"{name} = {getattr(m.at(when).base, name) * factor}" for name in PRICE_FIELDS]
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize(
+    ("text", "warned"),
+    [
+        (full_copy(), True),
+        (full_copy(day="prices_checked = 2026-12-17"), True),
+        (full_copy(0.8), False),  # 自己談的合約價：八折
+        (full_copy(day=f"prices_checked = {bundled_layer().prices_checked}"), False),  # 和內建同一天，沒有比較舊
+    ],
+    ids=["undated", "older", "contract", "same-day"],
+)
+def test_old_full_copy_of_the_price_list_is_reported(run: Runner, logs: Path, text: str, warned: bool) -> None:
+    """以前 init-rates 產生的整份複本會蓋掉內建的調價與門檻更正；使用者通常不記得自己有這個檔案。"""
+    user_rates_path().parent.mkdir(parents=True)
+    user_rates_path().write_text(text, encoding="utf-8")
+    err = run("report", "--input", str(logs / "side1")).err
+    # 調過價的模型也要算進去：複本裡的價格和內建的任何一段相同都算
+    assert (f"有 {len(bundled_layer().models)} 個模型的價格和內建價目表一樣" in err) is warned
+    assert ("和內建價目表一樣" in err) is warned
+    checks = run("doctor", "--format", "json", *SAMPLES).json()["checks"]
+    assert [c["status"] for c in checks if c["name"] == "rates_copy"] == ["warn"] * warned
+    found = sum(c["status"] == "warn" for c in checks)
+    assert found >= warned
+    last = run("doctor", *SAMPLES).out.splitlines()[-1]
+    assert last == (f"可以統計，但有 {found} 項注意，請看上面的說明。" if found else "可以正常統計。")
 
 
 # ---------------------------------------------------------------- doctor、cache

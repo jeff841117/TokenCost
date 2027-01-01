@@ -33,6 +33,9 @@ from .base import Adapter, FoundLogs, Sample, guard, stem, walk
 
 SYNTHETIC_MODEL = "<synthetic>"  # Claude Code 自己產生、沒有實際呼叫 API 的訊息
 CLAUDE_TYPES = frozenset(("user", "assistant", "summary", "system"))
+# 標題、摘要、檔案快照、排隊中的輸入這類沒有用量的行，種類很多而且常常新增：不逐一列名，看它們共同的欄位
+CLAUDE_IDS = ("sessionId", "leafUuid", "messageId", "uuid")
+JOURNAL = "journal.jsonl"  # 工作流程的進度，不是對話紀錄
 
 
 def claude_project_fallback(path: str) -> str:
@@ -98,6 +101,14 @@ def compaction_id(obj: object) -> str | None:
     return uid if isinstance(uid, str) and uid else None
 
 
+def _is_side_line(r: dict[str, Any]) -> bool:
+    """像是 Claude Code 寫的、沒有用量的行。模型回覆不算：回覆讀不到用量表示格式變了。"""
+    kind = r.get("type")
+    if not isinstance(kind, str) or kind == "assistant" or "payload" in r or "projectHash" in r:
+        return False
+    return any(isinstance(r.get(key), str) for key in CLAUDE_IDS)
+
+
 class ClaudeCodeAdapter(Adapter):
     name = "claude"
     label = "Claude Code"
@@ -106,9 +117,12 @@ class ClaudeCodeAdapter(Adapter):
     home_name = ".claude"
 
     def find_logs(self, home: Path, can_read_zst: bool) -> FoundLogs:
-        return FoundLogs(files=walk(home / "projects", (".jsonl",)))
+        found = FoundLogs()
+        logs = walk(home / "projects", (".jsonl",), found.unreadable)
+        found.files = [p for p in logs if os.path.basename(p) != JOURNAL]
+        return found
 
-    def sniff(self, sample: Sample) -> int:
+    def sniff(self, sample: Sample) -> float:
         if sample.kind != "jsonl":
             return 0
         score = 0
@@ -117,7 +131,22 @@ class ClaudeCodeAdapter(Adapter):
                 continue
             if "parentUuid" in r or "uuid" in r or "requestId" in r or isinstance(r.get("message"), dict):
                 score += 1
+        if not score and sample.records and all(map(_is_side_line, sample.records)):
+            return 0.5  # 還沒有對話，只有標題、摘要之類的行；看得到用量的其他格式優先
         return score
+
+    def lacks_usage(self, sample: Sample) -> bool:
+        for r in sample.records:
+            message = r.get("message")
+            if not isinstance(message, dict):
+                message = {}
+            if message.get("model") == SYNTHETIC_MODEL:
+                continue
+            usage = message.get("usage")
+            readable = isinstance(usage, dict) and bool(usage.keys() & {"input_tokens", "output_tokens"})
+            if readable != (r.get("type") == "assistant"):
+                return True  # 模型回覆沒有用量，或有用量的行不叫 assistant：欄位改名了
+        return False
 
     def parse(self, path: str) -> FileResult:
         res = FileResult(path, self.name)

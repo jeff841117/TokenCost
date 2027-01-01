@@ -343,6 +343,7 @@ _WATCH = _document(
         "warn_ratio": _number(),
         "level": _text("ok、warn 或 over"),
         "notes": _list(_text(), "讀取時遇到的問題"),
+        "problems": _list(_text(), "資料不完整的原因；有設預算、沒有超過時，結束代碼會是 4"),
         "used_ratio": _nullable(_number()),
         "burn_per_minute": _nullable(_number()),
         "projected_at_end": _nullable(_number()),

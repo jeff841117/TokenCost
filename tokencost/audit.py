@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
@@ -32,6 +33,7 @@ from .rates import RateTable
 from .report import Filters, iter_filtered
 from .usage import STANDARD, Usage
 
+OPENAI_MODEL = re.compile(r"(?:(?:openrouter/)?openai/|azure/)?(?:gpt|chatgpt|codex|o\d)")
 CACHE_BREAK, CONTEXT_BLOAT, LOOP = "cache_break", "context_bloat", "loop"
 KINDS = (CACHE_BREAK, CONTEXT_BLOAT, LOOP)
 KIND_LABELS = {CACHE_BREAK: "快取失效", CONTEXT_BLOAT: "Context 膨脹", LOOP: "疑似死循環"}
@@ -160,7 +162,9 @@ class _Pricer:
 
 def _cache_breaks(items: list[Usage], cfg: AuditConfig, pricer: _Pricer) -> list[tuple[int, Finding]]:
     found = []
-    for i, (prev, cur) in enumerate(pairwise(items), start=1):
+    # 顧問模型、自動壓縮這類附帶用量和主要的回應同時發生、沒有命中快取，拿來和前一回合比會誤報
+    turns = [(i, u) for i, u in enumerate(items) if not u.is_extra]
+    for (_, prev), (i, cur) in pairwise(turns):
         expected = prev.cache_read + prev.cache_write_5m + prev.cache_write_1h
         if expected < cfg.cache_min_tokens or cur.cache_read > expected * cfg.cache_drop_ratio:
             continue
@@ -170,7 +174,9 @@ def _cache_breaks(items: list[Usage], cfg: AuditConfig, pricer: _Pricer) -> list
         if recovered <= 0:
             continue
         gap = cur.ts - prev.ts
-        ttl = 3600 if prev.cache_write_1h > 0 else 300
+        # OpenAI 的快取約保留 30 分鐘或 12 小時；Claude 是 5 分鐘或 1 小時
+        openai = prev.source == "codex" or OPENAI_MODEL.match(prev.model) is not None
+        ttl = (43200 if openai else 3600) if prev.cache_write_1h > 0 else (1800 if openai else 300)
         if gap > ttl:
             reason = f"閒置 {duration(gap)}，超過快取有效時間 {duration(ttl)}"
         else:

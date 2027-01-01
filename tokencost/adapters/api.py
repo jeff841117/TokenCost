@@ -54,6 +54,7 @@ from .anthropic_usage import anthropic_parts, anthropic_tokens
 from .base import Adapter, Sample, file_mtime, guard, load_whole_json, stem
 
 WRAPPER_KEYS = ("response", "data", "body", "result", "message")
+LIST_KEYS = ("data", "items", "records", "responses")
 MAX_WRAPPER_DEPTH = 3
 TIME_KEYS = ("timestamp", "created_at", "time", "date", "created")
 SESSION_KEYS = ("session_id", "sessionId", "conversation_id", "conversationId")
@@ -246,11 +247,25 @@ def json_items(doc: object) -> list[object]:
         return []
     if find_response(doc) is not None:
         return [doc]
-    for key in ("data", "items", "records", "responses"):
+    for key in LIST_KEYS:
         value = doc.get(key)
         if isinstance(value, list):
             return value
     return []
+
+
+def _unknown_shape(doc: object) -> bool:
+    """有內容、但不是看得懂的結構。空的清單（例如 ``{"object": "list", "data": []}``）是真的沒有紀錄，不算。"""
+    return bool(doc) and not (isinstance(doc, dict) and any(doc.get(key) == [] for key in LIST_KEYS))
+
+
+def _failed(obj: object, depth: int = 0) -> bool:
+    """失敗、取消或過期的請求：本來就沒有用量。"""
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("error") or obj.get("type") in ("errored", "canceled", "expired"):
+        return True
+    return depth < MAX_WRAPPER_DEPTH and any(_failed(obj.get(key), depth + 1) for key in WRAPPER_KEYS)
 
 
 class ApiLogAdapter(Adapter):
@@ -266,6 +281,18 @@ class ApiLogAdapter(Adapter):
             if any(k in head for k in ('"usage"', '"usageMetadata"', '"usage_metadata"')) and ('"model' in head):
                 return 2
         return 0
+
+    def lacks_usage(self, sample: Sample) -> bool:
+        if sample.kind != "json":
+            if not sample.records:
+                return bool(sample.head.strip())  # 有內容，卻沒有一行是 JSON 物件
+            items: list[Any] = list(sample.records)
+        elif not sample.complete:
+            return True  # 檔案不小，卻一筆都讀不到
+        else:
+            doc = sample.document()
+            items = json_items(doc) or ([doc] if _unknown_shape(doc) else [])
+        return any(find_response(r) is None and not _failed(r) for r in items)
 
     def parse(self, path: str) -> FileResult:
         res = FileResult(path, self.name)

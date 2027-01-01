@@ -30,7 +30,7 @@ from .usage import FileResult, Usage, text
 
 CACHE_ENV = "TOKENCOST_CACHE_DIR"
 CACHE_FILE = "parse-cache.json"
-SCHEMA = 3
+SCHEMA = 4
 TMP_PREFIX, TMP_SUFFIX = ".parse-cache-", ".tmp"
 TMP_MAX_AGE = 3600.0  # 寫到一半就被中止的暫存檔，超過一小時就清掉
 

@@ -334,10 +334,60 @@ def test_effective_from_outside_price_changes_is_rejected() -> None:
         RateTable.from_dict({"models": {"m": {**OLD, "effective_from": date(2027, 1, 1)}}})
 
 
-# ---------------------------------------------------------------- 內建價格（官方價格頁，2026-12-23）
+# ---------------------------------------------------------------- 內建價格（各家公告與當時的官方價格頁，2027-01-01 查）
 
 
 class TestBundledChanges:
+    @pytest.mark.parametrize(
+        ("model", "start", "before", "after"),
+        [  # 輸入、輸出、快取寫入 5 分鐘、1 小時、快取讀取
+            ("claude-sonnet-5-5", "2026-10-07", (2, 10, 2.5, 4, 0.2), (2, 10, 2.5, 4, 0.1)),
+            ("gpt-5.6-sol", "2026-08-21", (5, 30, 6.25, 12.5, 0.5), (4, 20, 5, 10, 0.4)),
+            ("gpt-5.6-sol", "2026-12-01", (4, 20, 5, 10, 0.4), (5, 30, 6.25, 12.5, 0.5)),
+            ("gpt-5.6-terra", "2026-07-30", (2.5, 15, 3.125, 6.25, 0.25), (2, 12, 2.5, 5, 0.2)),
+            ("gpt-5.6-luna", "2026-07-30", (1, 6, 1.25, 2.5, 0.1), (0.2, 1.2, 0.25, 0.5, 0.02)),
+            ("gemini-4-carbon", "2026-12-01", (2, 10, 2, 2, 0.1), (4, 20, 4, 4, 0.2)),
+            ("gemini-4-argon", "2026-12-01", (2, 10, 2, 2, 0.1), (4, 20, 4, 4, 0.2)),
+            ("gemini-3.6-flash", "2026-08-13", (1.5, 7.5, 1.5, 1.5, 0.15), (0.75, 3.75, 0.75, 0.75, 0.075)),
+            (
+                "deepseek-v4-pro",
+                "2026-08-16T16:00",
+                (0.435, 0.87, 0.435, 0.435, 0.003625),
+                (1.32, 3.96, 1.32, 1.32, 0.044),
+            ),
+            (
+                "deepseek-v4-flash",
+                "2026-08-16T16:00",
+                (0.14, 0.28, 0.14, 0.14, 0.0028),
+                (0.44, 1.32, 0.44, 0.44, 0.014),
+            ),
+            ("deepseek-v4-flash", "2026-09-10T04:00", (0.44, 1.32, 0.44, 0.44, 0.014), (0.3, 1.2, 0.3, 0.3, 0.006)),
+        ],
+    )
+    def test_past_changes_start_at_the_published_time(
+        self, model: str, start: str, before: tuple[float, ...], after: tuple[float, ...]
+    ) -> None:
+        """以前調過價的模型，舊用量要用當時的價格；只收錄現在的價格會靜靜算錯。"""
+        rt = RateTable.bundled()
+        assert prices(found(rt, model, ts(start) - 1)) == before
+        assert prices(found(rt, model, ts(start))) == after
+
+    @pytest.mark.parametrize(
+        ("day", "short", "long"),
+        [  # 每次 10 萬輸入、1 萬輸出；超過 272,000 的請求整筆改用長上下文價
+            ("2026-08-20", 0.5 + 0.3, 3 + 0.45),
+            ("2026-08-21", 0.4 + 0.2, 2.4 + 0.3),
+            ("2026-11-30", 0.4 + 0.2, 2.4 + 0.3),
+            ("2026-12-01", 0.5 + 0.3, 3 + 0.45),
+        ],
+    )
+    def test_promotion_also_covers_long_requests(self, day: str, short: float, long: float) -> None:
+        rt = RateTable.bundled()
+        for inp, expected in ((100_000, short), (300_000, long)):
+            cost = rt.cost("gpt-5.6-sol", inp, 10_000, 0, 0, 0, ts(day))
+            assert cost is not None
+            assert sum(cost) == pytest.approx(expected)
+
     @pytest.mark.parametrize("model", ["gemini-3.8-flash", "gemini-3.6-flash"])
     def test_gemini_flash_doubles_in_2027(self, model: str) -> None:
         rt = RateTable.bundled()
@@ -360,9 +410,28 @@ class TestBundledChanges:
                 old.cache_read,
             )
 
+    def test_gemini_4_batch_keeps_free_cache_writes(self) -> None:
+        """官方：Batch 不在 2027-01-12 的調整內，快取寫入仍照 Batch 的輸入價，不加價。"""
+        rt = RateTable.bundled()
+        models = [m.pattern for m in rt.models if m.pattern.startswith("gemini-4-")] + ["gemini-helium"]
+        for model in models:
+            m = found(rt, model, ts("2027-01-12"))
+            batch, flex = (m.base.times(m.service_tiers[name]) for name in ("batch", "flex"))
+            assert batch.input == pytest.approx(m.base.input / 2)
+            assert batch.cache_write_5m == batch.cache_write_1h == pytest.approx(batch.input)
+            assert flex.cache_write_5m == pytest.approx(flex.input * 1.25)
+
     def test_only_announced_models_change(self) -> None:
         changed = {m.pattern for m in RateTable.bundled().models if m.changes}
         assert changed == {
+            "claude-sonnet-5-5",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "deepseek-v4-flash*",
+            "deepseek-v4-pro",
             "gemini-3.8-flash",
             "gemini-3.6-flash",
             "gemini-4-carbon",

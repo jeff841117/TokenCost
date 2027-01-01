@@ -47,6 +47,12 @@ TOP_LEVEL_KEYS = frozenset(
     ("currency", "long_context_threshold", "models", "exchange_rates", "replace_defaults", "prices_checked")
 )
 STALE_AFTER_DAYS = 90  # 查價日期超過這麼久就提醒：各家大約每季都有調價或新模型
+OLD_COPY_MODELS = 10  # 至少這麼多模型的價格和內建一樣，才算是整份複本
+OLD_COPY_ADVICE = (
+    "沒有自己改過任何內容（包括匯率），就把這個檔案改名，直接用內建價格；"
+    "有改過，用 tokencost init-rates 新檔名 產生新的範本，只留自己改的模型與匯率，"
+    "並保留範本裡那些模型的 long_context_threshold、service_tiers、price_changes"
+)
 DEFAULT_THRESHOLD = 200_000
 DEFAULT_CURRENCY = "USD"
 SAME = "same"
@@ -353,6 +359,7 @@ class RateTable:
         sources: Sequence[str] = (BUNDLED_NAME,),
         exchange_rates: dict[str, float] | None = None,
         prices_checked: dict[str, date] | None = None,
+        old_copies: list[tuple[str, str]] | None = None,
     ) -> None:
         self.models = models
         self.threshold = threshold
@@ -363,6 +370,7 @@ class RateTable:
         # 萬用字元規則：越長（越具體）越優先；同長度依費率表裡的順序
         self._globs = sorted((m for m in models if _is_glob(m.pattern)), key=lambda m: -len(m.pattern))
         self.prices_checked = dict(prices_checked or {})  # 來源 → 查價日期（沒寫的來源不在裡面）
+        self.old_copies = list(old_copies or [])  # 像是整份舊價目表的來源 → 說明
         self._cache: dict[str, tuple[ModelRates | None, int]] = {}
         self._tier_cache: dict[tuple[str, float, str], tuple[Prices, Prices | None]] = {}
 
@@ -406,6 +414,19 @@ class RateTable:
             names = "、".join(layer.source for layer in layers) or "費率表"
             raise RatesError(f'{names}：至少要有一個 [models."模型名稱"] 區段')
         used = {m.source for m in models.values()}
+        bundled = (
+            {m.pattern: {s.base for s in (m, *m.changes)} for m in layers[0].models}
+            if sources[0] == BUNDLED_NAME
+            else {}
+        )
+        # 很多模型的價格和內建一樣、查價日又比較舊：以前用 init-rates 產生的整份複本，會蓋掉內建後來的更正
+        old_copies = []
+        for layer in layers[1:] if bundled else []:
+            same = sum(m.source == layer.source and m.base in bundled.get(m.pattern, ()) for m in models.values())
+            day, latest = layer.prices_checked, layers[0].prices_checked
+            if same >= OLD_COPY_MODELS and (day is None or (latest is not None and day < latest)):
+                why = f"查價日期 {day} 比內建的舊" if day else "沒有寫查價日期"
+                old_copies.append((layer.source, f"有 {same} 個模型的價格和內建價目表一樣，而且{why}"))
         return cls(
             list(models.values()),
             threshold,
@@ -413,6 +434,7 @@ class RateTable:
             sources,
             exchange,
             {source: day for source, day in checked.items() if source in used},
+            old_copies,
         )
 
     @classmethod

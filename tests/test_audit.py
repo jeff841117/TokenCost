@@ -78,6 +78,27 @@ class TestCacheBreak:
         assert "前面的內容" in audit(data, RT).of(CACHE_BREAK)[0].detail
 
     @pytest.mark.parametrize(
+        ("source", "model", "long_cache", "lifetime"),
+        [
+            ("claude", "m", False, 5 * 60),
+            ("claude", "m", True, 60 * 60),
+            ("codex", "m", False, 30 * 60),
+            ("codex", "m", True, 12 * 60 * 60),
+            ("api", "gpt-x", False, 30 * 60),  # API 回應紀錄看模型名稱判斷是哪一家
+            ("api", "openai/gpt-x", True, 12 * 60 * 60),
+            ("api", "claude-x", False, 5 * 60),
+        ],
+    )
+    def test_idle_reason_depends_on_the_cache_lifetime_of_each_provider(
+        self, source: str, model: str, long_cache: bool, lifetime: int
+    ) -> None:
+        rates = RateTable.from_dict({"models": {model: {"input": 1, "output": 1, "cache_write": 1, "cache_read": 0.1}}})
+        first = u(0, cw1h=50_000) if long_cache else u(0, cw=50_000)
+        for gap, reason in ((lifetime, "前面的內容"), (lifetime + 1, "閒置")):
+            data = [x._replace(source=source, model=model) for x in (first, u(gap, inp=50_100))]
+            assert reason in audit(data, rates).of(CACHE_BREAK)[0].detail
+
+    @pytest.mark.parametrize(
         "data",
         [
             [u(0, cw=50_000), u(10, cr=50_000, cw=500)],  # 正常命中

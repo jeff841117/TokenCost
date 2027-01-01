@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
-from ..usage import STANDARD, clamp_reasoning, tier_name, token_count
+from ..usage import EXTRA_MARK, STANDARD, clamp_reasoning, tier_name, token_count
 
 # 還沒輸出就拒答時，仍然收費的類別
 BILLED_REFUSALS = frozenset(("bio", "frontier_llm", "reasoning_extraction"))
@@ -127,5 +127,5 @@ def anthropic_parts(message: dict[str, Any], block: dict[str, Any]) -> list[Part
             continue
         tokens = anthropic_tokens(it)
         if any(tokens):
-            parts.append(Part(f"#{i}", name if isinstance(name, str) and name else None, tokens, part_tier))
+            parts.append(Part(f"{EXTRA_MARK}{i}", name if isinstance(name, str) and name else None, tokens, part_tier))
     return parts

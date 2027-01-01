@@ -47,6 +47,9 @@ CODEX_SUBDIRS = ("sessions", "archived_sessions")
 CODEX_TYPES = frozenset(
     ("session_meta", "turn_context", "event_msg", "response_item", "compacted", "token_usage_record")
 )
+TOOL_RESULTS = frozenset(("function_call_output", "custom_tool_call_output"))
+REPLY_STARTED = frozenset(("reasoning", "function_call", "custom_tool_call"))
+TURN_DONE = frozenset(("task_complete", "turn_complete"))
 Counts = tuple[int, int, int, int, int]  # 輸入、輸出、推理、快取寫入、快取讀取
 
 
@@ -87,13 +90,13 @@ class CodexAdapter(Adapter):
     home_name = ".codex"
 
     def find_logs(self, home: Path, can_read_zst: bool) -> FoundLogs:
+        found = FoundLogs()
         groups: dict[str, list[str]] = {}
         for sub in CODEX_SUBDIRS:
-            for path in walk(home / sub, (".jsonl", ".jsonl.zst")):
+            for path in walk(home / sub, (".jsonl", ".jsonl.zst"), found.unreadable):
                 name = os.path.basename(path)
                 key = name[: -len(".zst")] if is_zst(name) else name
                 groups.setdefault(key, []).append(path)
-        found = FoundLogs()
         for key in sorted(groups):
             candidates = groups[key]
             readable = [p for p in candidates if can_read_zst or not is_zst(p)]
@@ -110,6 +113,27 @@ class CodexAdapter(Adapter):
         if sample.kind != "jsonl":
             return 0
         return sum(1 for r in sample.records if "payload" in r and r.get("type") in CODEX_TYPES)
+
+    def lacks_usage(self, sample: Sample) -> bool:
+        # Codex 要等一次回覆結束、它呼叫的工具也全部跑完才寫用量，所以確定有一次回覆跑完才算：
+        # 有最後的回覆內容，或工具有結果之後又開始了下一次回覆（只有結果時，可能還有別的工具在跑）
+        finished = tool_done = False
+        for record in sample.records:
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            kind = payload.get("type")
+            usage = None
+            if record.get("type") == "token_usage_record":
+                usage = payload.get("usage")
+            elif kind == "token_count" and isinstance(info := payload.get("info"), dict):
+                usage = info.get("last_token_usage")
+            if isinstance(usage, dict) and usage.keys() & {"input_tokens", "output_tokens"}:
+                return False  # 用量讀得到，只是 0
+            finished |= tool_done and kind in REPLY_STARTED
+            finished |= kind in TURN_DONE and bool(payload.get("last_agent_message"))
+            tool_done = kind in TOOL_RESULTS or (tool_done and kind != "turn_aborted")
+        return finished
 
     def parse(self, path: str) -> FileResult:
         res = FileResult(path, self.name)

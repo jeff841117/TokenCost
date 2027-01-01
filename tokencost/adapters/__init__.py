@@ -9,7 +9,7 @@ from __future__ import annotations
 from ..usage import FileResult
 from ..zstd import ZstdError
 from .api import ApiLogAdapter
-from .base import Adapter, FoundLogs, Sample, read_sample
+from .base import Adapter, FoundLogs, Sample, read_sample, shows_tokens
 from .claude import ClaudeCodeAdapter
 from .codex import CodexAdapter
 from .csv_logs import CsvAdapter
@@ -48,9 +48,12 @@ def get(name: str) -> Adapter:
 
 def detect(path: str) -> Adapter | None:
     """看檔案開頭判斷格式；認不出來時回傳 None。讀不到檔時丟出 OSError 或 ZstdError。"""
-    sample = read_sample(path)
+    return _best_match(read_sample(path))
+
+
+def _best_match(sample: Sample) -> Adapter | None:
     best: Adapter | None = None
-    best_score = 0
+    best_score = 0.0
     for adapter in ADAPTERS:
         score = adapter.sniff(sample)
         if score > best_score:
@@ -62,14 +65,21 @@ def parse_job(job: tuple[str, str]) -> FileResult:
     """平行處理用的進入點：``(解析器名稱或 auto, 路徑)`` → 解析結果。"""
     name, path = job
     try:
-        if name != AUTO:
-            return get(name).parse(path)
         try:
-            adapter = detect(path)
+            adapter = detect(path) if name == AUTO else get(name)
         except (OSError, ZstdError) as e:
             return FileResult(path, AUTO, error=str(e))
         if adapter is None:
             return FileResult(path, AUTO, unrecognized=True)
-        return adapter.parse(path)
+        found = adapter.parse(path)
+        if not (found.records or found.duplicates or found.bad_lines or found.error):
+            # 一筆用量都沒讀到：格式變了，或指定錯格式（其實是別種紀錄），都不能當作 0
+            sample = read_sample(path)
+            found.unrecognized = (
+                _best_match(sample) not in (None, adapter)
+                or adapter.lacks_usage(sample)
+                or (adapter.sniff(sample) < 1 and shows_tokens(path))
+            )
+        return found
     except Exception as e:  # 最後一道防線：任何意外都不能讓整次掃描中止
         return FileResult(path, name, error=f"{type(e).__name__}: {e}")

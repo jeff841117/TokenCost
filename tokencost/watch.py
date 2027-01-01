@@ -13,6 +13,8 @@
 
 監控途中讀檔失敗（紀錄正在搬移、網路磁碟暫時斷線）只在畫面上顯示原因，下一次更新再試，不會結束。
 
+``--once`` 給排程判斷：超過預算是 3；沒超過、但資料不完整是 4，因為這時算出來的金額偏低，不能當作沒超過。
+
 監控迴圈只依賴標準函式庫：每隔 ``--interval`` 秒重新找檔、只重新解析有變動的檔案（記憶體裡的解析快取），
 重算視窗內的累積消耗並刷新畫面。時鐘與 sleep 都可以替換，方便測試；``--once`` 只算一次就結束。
 """
@@ -29,6 +31,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from typing import IO, Any
 
 from .formatters import compact, duration, format_percent, money, printable, totals_dict
+from .gate import EXIT_INCOMPLETE
 from .rates import RateTable
 from .report import Filters, Totals, build_report, iter_filtered
 from .usage import Usage
@@ -85,6 +88,10 @@ class WindowStatus:
     warn_ratio: float = 0.8
     last_block_end: float | None = None
     notes: list[str] = field(default_factory=list)  # 這次讀取遇到的問題
+    unknown_tiers: dict[tuple[str, str], int] = field(default_factory=dict)  # 視窗內沒有倍率的計價方案
+    unpriced: dict[str, int] = field(default_factory=dict)  # 視窗內沒有費率的模型
+    problems: list[str] = field(default_factory=list)  # 資料不完整的原因；這時算出來的金額偏低
+    allow_incomplete: bool = False
 
     @property
     def end(self) -> float | None:
@@ -117,7 +124,7 @@ class WindowStatus:
     def budget_hit_at(self) -> float | None:
         """照目前燃燒率，什麼時候會達到預算；已經超過、沒有預算或不會在重置前達到時為 None。"""
         rate = self.burn_per_minute
-        if self.budget is None or rate is None or self.totals.cost_total >= self.budget:
+        if self.budget is None or rate is None or self.level == OVER:
             return None
         hit = self.now + (self.budget - self.totals.cost_total) / rate * 60
         end = self.end
@@ -132,9 +139,17 @@ class WindowStatus:
         ratio = self.used_ratio
         if ratio is None:
             return OK
+        ratio = round(ratio, 6)
         if ratio >= 1:
             return OVER
         return WARN if ratio >= self.warn_ratio else OK
+
+    @property
+    def exit_code(self) -> int:
+        """``--once`` 的結束代碼。已經超過時一定是 3：資料補齊只會更多；沒有預算就沒有東西要判斷，一律 0。"""
+        if self.level == OVER:
+            return EXIT_OVER_BUDGET
+        return EXIT_INCOMPLETE if self.budget and self.problems and not self.allow_incomplete else 0
 
 
 def compute_status(
@@ -170,6 +185,8 @@ def compute_status(
     status.totals = report.total
     status.by_model = [(k[0], t) for k, t in report.rows]
     status.first_ts = report.first_ts
+    status.unknown_tiers = dict(report.unknown_tiers)
+    status.unpriced = dict(report.unpriced_models)
     return status
 
 
@@ -235,7 +252,7 @@ def render_status(
             forecast = []
             if s.projected_at_end is not None:
                 forecast.append(f"重置時約 {money(s.projected_at_end, currency)}")
-            if s.budget and t.cost_total < s.budget:
+            if s.budget and s.level != OVER:
                 hit = s.budget_hit_at
                 if hit is not None:
                     forecast.append(f"{_clock(hit, offset)} 會達到預算")
@@ -284,6 +301,7 @@ def status_dict(s: WindowStatus, meta: dict[str, Any]) -> dict[str, Any]:
         "warn_ratio": s.warn_ratio,
         "level": s.level,
         "notes": s.notes,
+        "problems": s.problems,
         "used_ratio": _round(s.used_ratio),
         "burn_per_minute": _round(s.burn_per_minute),
         "projected_at_end": _round(s.projected_at_end),
@@ -377,7 +395,9 @@ def run_watch(
     clock: Callable[[], float] | None = None,
     alert: Callable[[WindowStatus], str | None] | None = None,
 ) -> int:
-    """每隔 interval 秒取一次狀態並刷新畫面。--once 時只做一次，超過預算回傳 3。Ctrl+C 正常結束（0）。
+    """每隔 interval 秒取一次狀態並刷新畫面。Ctrl+C 正常結束（0）。
+
+    --once 時只做一次，回傳 :attr:`WindowStatus.exit_code`；資料不完整、不能判定時在標準錯誤說明原因。
 
     sleep 與 clock 沒給時，呼叫當下才取用 time.sleep／time.time（測試可以替換）。
     """
@@ -404,7 +424,13 @@ def run_watch(
             if message and once:
                 print(message, file=sys.stderr)
             if once:
-                return EXIT_OVER_BUDGET if status.level == OVER else 0
+                if status.exit_code == EXIT_INCOMPLETE:
+                    print(
+                        f"預算檢查：無法判定。資料不完整，實際金額可能更高：{'；'.join(status.problems)}。"
+                        "確定可以接受時加上 --allow-incomplete。",
+                        file=sys.stderr,
+                    )
+                return status.exit_code
             if not clear:
                 stream.write("\n")
             sleep(interval)

@@ -19,6 +19,7 @@ htmlcov/
 # 匯出的報表（避免不小心把自己的用量資料提交上去）
 /*.csv
 /*.json
+.tokencost-*.tmp
 
 # 編輯器與系統
 .vscode/

@@ -16,7 +16,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 
 from .adapters import parse_job
-from .adapters.base import file_size
+from .adapters.base import is_empty
 from .adapters.codex import event_prefix
 from .cache import ParseCache, stamp
 from .discovery import LogFile
@@ -46,8 +46,9 @@ class ScanResult:
     file_errors: list[tuple[str, str]] = field(default_factory=list)
     # 自動偵測認不出格式的檔案
     unrecognized: list[str] = field(default_factory=list)
-    # unrecognized 裡面有幾個是空檔案：沒有內容，不影響金額
-    empty_files: int = 0
+    missing_parents: set[str] = field(default_factory=set)  # 分叉來源的 session，這次沒有掃描到它的檔案
+    # 有問題但不影響這次金額的檔案：空檔案，以及統計範圍開始之前就沒再動過的檔案
+    harmless: set[str] = field(default_factory=set)
     duplicates: int = 0
     # 有發生、但紀錄沒有留下用量的請求數（Claude Code 的對話壓縮）
     unmetered: int = 0
@@ -161,10 +162,12 @@ def merge_results(results: Iterable[FileResult]) -> ScanResult:
     unmetered: set[str] = set()
     results = list(results)
     roots = _root_sessions(results)
+    out.missing_parents = {r.parent_id for r in results if r.parent_id} - {r.session_id for r in results}
     for r in results:
         if r.unrecognized:
             out.unrecognized.append(r.path)
-            out.empty_files += file_size(r.path) == 0
+            if is_empty(r.path):
+                out.harmless.add(r.path)
             continue
         out.files_scanned += 1
         out.files_by_source[r.source] = out.files_by_source.get(r.source, 0) + 1

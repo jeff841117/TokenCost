@@ -17,9 +17,9 @@ from . import __version__
 from .adapters import LOCAL_TOOLS
 from .cache import cache_info, default_cache_dir
 from .discovery import discover_local
-from .rates import STALE_AFTER_DAYS, RatesError, resolve_rates
+from .rates import OLD_COPY_ADVICE, STALE_AFTER_DAYS, RatesError, resolve_rates
 from .scanner import can_spawn
-from .zstd import BACKEND_ENV, detect_backend
+from .zstd import BACKEND_ENV, HOW_TO_ENABLE, detect_backend
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 MARKS = {OK: "[正常]", WARN: "[注意]", FAIL: "[錯誤]"}
@@ -48,6 +48,10 @@ def _rates(paths: Sequence[str], today: date) -> list[Check]:
                 "更新 tokencost，或到官方價格頁核對後更新自己的費率表與 prices_checked",
             )
         )
+    checks += [
+        Check("rates_copy", WARN, f"{source} {why}，會蓋掉內建的調價與門檻更正", OLD_COPY_ADVICE)
+        for source, why in rates.old_copies
+    ]
     return checks
 
 
@@ -55,7 +59,7 @@ def _zstd(can_read: bool, skipped: int) -> Check:
     backend = detect_backend()
     if can_read and backend is not None:
         return Check("zstd", OK, f"可以讀 .zst 壓縮紀錄（使用 {backend.name}）")
-    advice = "pip install zstandard、安裝 zstd 命令列工具，或改用 Python 3.14 以上"
+    advice = HOW_TO_ENABLE
     if os.environ.get(BACKEND_ENV):
         advice = f"環境變數 {BACKEND_ENV} 目前設為 {os.environ[BACKEND_ENV]}；或 {advice}"
     if skipped:
@@ -82,6 +86,10 @@ def _logs(homes: Mapping[str, Path]) -> tuple[list[Check], int]:
         checks.append(
             Check("logs_access", FAIL, f"{len(unreadable):,} 個紀錄檔沒有讀取權限", "用擁有這些檔案的帳號執行")
         )
+    if found.unreadable:
+        path, why = found.unreadable[0]
+        message = f"{len(found.unreadable):,} 個資料夾列不出內容，裡面的紀錄不會算進去（例如 {path}：{why}）"
+        checks.append(Check("logs_folders", FAIL, message, "沒有權限時，用擁有這些資料夾的帳號執行"))
     return checks, len(found.skipped_zst)
 
 

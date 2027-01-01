@@ -11,6 +11,7 @@ from typing import Any, NamedTuple
 UNKNOWN_MODEL = "(未知模型)"
 UNKNOWN_PROJECT = "(未知專案)"
 STANDARD = "standard"
+EXTRA_MARK = "#"  # 識別碼裡有這個字元：同一則回應附帶的用量（Codex 的識別碼另有用途，不看）
 
 
 class Usage(NamedTuple):
@@ -41,6 +42,11 @@ class Usage(NamedTuple):
     def total_input(self) -> int:
         """判斷長上下文用的「單次輸入總量」：輸入 + 快取寫入 + 快取讀取。"""
         return self.input + self.cache_write_5m + self.cache_write_1h + self.cache_read
+
+    @property
+    def is_extra(self) -> bool:
+        """同一則回應附帶的用量（伺服器自動壓縮、顧問模型、改由其他模型回答前的嘗試），不是對話的下一個回合。"""
+        return self.source != "codex" and self.key is not None and EXTRA_MARK in self.key
 
 
 def merge_max(a: Usage, b: Usage) -> Usage:

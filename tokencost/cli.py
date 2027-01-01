@@ -5,7 +5,7 @@
     1    執行失敗（找不到任何紀錄檔、無法寫入輸出檔、init-rates 的目標已存在、內部錯誤）
     2    用法或設定錯誤（參數不合法、費率表有問題、指定的路徑不存在）
     3    超過上限（report／audit／compare 的 --fail-over、watch --once 的 --budget）
-    4    有設定 --fail-over、金額沒有超過，但資料不完整所以不能當作通過
+    4    有設定上限或預算、金額沒有超過，但資料不完整所以不能當作通過
     130  使用者按 Ctrl+C 中斷
 """
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import errno
 import json
 import os
 import re
@@ -27,19 +28,21 @@ from typing import Any, NoReturn
 
 from . import __version__
 from .adapters import ADAPTERS, AUTO, LOCAL_TOOLS, NAMES
+from .adapters.base import file_mtime
 from .audit import AuditConfig, audit, audit_dict, render_audit_markdown, render_audit_table
 from .cache import CACHE_ENV, ParseCache, cache_info, clear_cache
 from .compare import compare_dict, currency_symbol, render_compare_markdown, render_compare_table
 from .discovery import Discovery, discover_inputs, discover_local
-from .doctor import FAIL, MARKS, run_checks
+from .doctor import FAIL, MARKS, WARN, run_checks
 from .formatters import display_width, format_percent, money, render_json, render_table, write_csv
-from .gate import EXCEEDED, PASS, Gate, data_problems
+from .gate import EXCEEDED, PASS, UNRECOGNIZED, Gate, data_problems
 from .html_compare import CompareContext, render_compare_html
 from .html_report import SOURCE_LABELS, HtmlContext, render_html
 from .metrics import Summary, summarize
 from .output import open_atomic, write_atomic
 from .rates import (
     BUNDLED_NAME,
+    OLD_COPY_ADVICE,
     PRICE_FIELDS,
     RATES_ENV,
     STALE_AFTER_DAYS,
@@ -69,7 +72,7 @@ from .watch import (
     run_watch,
     status_dict,
 )
-from .zstd import BACKEND_ENV, detect_backend
+from .zstd import BACKEND_ENV, HOW_TO_ENABLE, detect_backend
 
 EXIT_OK = 0
 EXIT_FAILURE = 1
@@ -304,7 +307,7 @@ WATCH_EPILOG = """\
   tokencost watch --budget 20                        本機紀錄，5 小時區塊、預算 20 美元，每 10 秒刷新
   tokencost watch --window 5h --budget 600 --currency TWD
   tokencost watch runs\\codex --mode rolling --window 1h
-  tokencost watch --budget 20 --once                 只算一次就結束（超過預算時結束代碼為 3）
+  tokencost watch --budget 20 --once                 只算一次就結束（超過預算時結束代碼為 3，資料不完整時為 4）
   tokencost watch --budget 20 --once --at 2026-12-13T18:00
   tokencost watch --budget 20 --on-alert "通知指令"    達到警告門檻與超過預算時各執行一次
 
@@ -339,7 +342,7 @@ def _add_gate_args(p: argparse.ArgumentParser, metavar: str, what: str) -> None:
 
 def _add_tool_dirs(p: argparse._ArgumentGroup | argparse.ArgumentParser) -> None:
     for a in LOCAL_TOOLS:
-        env = f"環境變數 {a.home_env} 或 " if a.home_env else ""
+        env = f"環境變數 {a.home_env} 或 " if a.home_env else " "
         p.add_argument(f"--{a.name}-dir", metavar="DIR", help=f"{a.label} 資料夾（預設{env}~/{a.home_name}）")
 
 
@@ -561,7 +564,16 @@ def _add_watch_args(p: argparse.ArgumentParser) -> None:
     )
     o = p.add_argument_group("更新")
     o.add_argument("--interval", type=parse_interval, default=10.0, metavar="DURATION", help="多久更新一次（預設 10s）")
-    o.add_argument("--once", action="store_true", help="只算一次就結束（超過預算時結束代碼為 3），適合自動化")
+    o.add_argument(
+        "--once",
+        action="store_true",
+        help="只算一次就結束，適合自動化；超過 --budget 時結束代碼為 3，沒超過但資料不完整時為 4",
+    )
+    o.add_argument(
+        "--allow-incomplete",
+        action="store_true",
+        help="搭配 --once 與 --budget：資料不完整（檔案讀不到、模型沒有費率等）也照算出來的金額判斷",
+    )
     o.add_argument(
         "--format", choices=("table", "json"), default="table", help="輸出格式；json 只能和 --once 一起用（預設 table）"
     )
@@ -783,8 +795,21 @@ def _no_logs(args: argparse.Namespace, inputs: list[Path] | None, homes: dict[st
     elif homes:
         where = "、".join(str(p) for p in homes.values())
     else:
-        where = f"--source {args.source} 沒有預設資料夾，請用 --input 指定檔案"
+        how = "用 --input " if hasattr(args, "input") else ""
+        where = f"--source {args.source} 沒有預設資料夾，請{how}指定檔案"
     return CliError(f"找不到任何紀錄檔（找過：{where}）。", EXIT_FAILURE)
+
+
+def _untouched(path: str, start: float) -> bool:
+    """確定在 start 之前就沒再動過。讀不到修改時間的檔案（路徑太長、剛被搬走、網路磁碟斷線）不能當作沒動過。"""
+    modified = file_mtime(path)
+    return modified is not None and modified < start
+
+
+def _forgive_old_files(result: ScanResult, start: float) -> None:
+    """確定在統計範圍開始前就沒再動過的檔案：它們的壞行、錯誤、認不出格式都不影響這次的金額。"""
+    troubled = {p for p, _ in [*result.bad_line_files, *result.file_errors]} | set(result.unrecognized)
+    result.harmless |= {p for p in troubled if _untouched(p, start)}
 
 
 def _collect(args: argparse.Namespace, inputs: list[Path] | None = None) -> Collected:
@@ -795,10 +820,13 @@ def _collect(args: argparse.Namespace, inputs: list[Path] | None = None) -> Coll
         inputs = getattr(args, "input", None)
     started = time.perf_counter()
     found, homes, explicit = _discover(args, inputs, detect_backend() is not None)
-    if not found.files and not found.skipped_zst:
+    if not (found.files or found.skipped_zst or found.unreadable):
         raise _no_logs(args, inputs, homes)
     cache = ParseCache.disabled() if args.no_cache else ParseCache.open()
     result = scan(found.files, args.jobs, cache)
+    if args.since:
+        start = datetime.combine(args.since, datetime.min.time(), timezone(args.utc_offset)).timestamp()
+        _forgive_old_files(result, start)
     redactor: Redactor | None = getattr(args, "redactor", None)
     if redactor is not None:
         if filters.project:  # 要用原本的專案名稱篩選，之後才換成代號
@@ -828,6 +856,9 @@ def _rates_age_notes(c: Collected) -> list[str]:
         f"注意：{source if source == BUNDLED_NAME else c.shown_path(source)} 的查價日期是 {day}，"
         f"已經超過 {STALE_AFTER_DAYS} 天，價格可能不是最新的。"
         for source, day in c.rates.stale_sources(today)
+    ] + [
+        f"注意：{c.shown_path(source)} {why}，內建的調價與門檻更正會被它蓋掉。{OLD_COPY_ADVICE}。"
+        for source, why in c.rates.old_copies
     ]
 
 
@@ -841,6 +872,19 @@ def _coverage_notes(c: Collected) -> list[str]:
             f"掃描到的 Claude Code 紀錄裡有 {c.result.unmetered:,} 次對話壓縮沒有留下用量，"
             "這些請求的費用沒有算進去（紀錄格式的限制）。"
         )
+    return notes
+
+
+def _missing_notes(found: Discovery) -> list[str]:
+    """指定了好幾個資料夾，其中有的沒有任何紀錄檔：可能是路徑寫錯，或還沒同步過來。"""
+    return [f"注意：在 {p} 沒有找到紀錄檔。" for p in found.without_logs]
+
+
+def _listed(title: str, items: list[tuple[str, str]]) -> list[str]:
+    """一行說明，下面逐一列出路徑與原因。"""
+    notes = [title, *(f"  {p}：{e}" for p, e in items[:MAX_LISTED])]
+    if len(items) > MAX_LISTED:
+        notes.append(f"  …另有 {len(items) - MAX_LISTED:,} 個（--format json 可看完整清單）")
     return notes
 
 
@@ -863,7 +907,7 @@ def _notes(args: argparse.Namespace, c: Collected, report: Report) -> list[str]:
         f"（模型另有設定者除外）；日期以 UTC{format_utc_offset(args.utc_offset)} 切日。"
     )
     for name in sorted(c.explicit_homes | ({args.source} & set(c.homes))):
-        if not result.files_by_source.get(name) and not (name == "codex" and found.skipped_zst):
+        if not any(f.adapter == name for f in found.files) and not (name == "codex" and found.skipped_zst):
             notes.append(f"在 {c.shown_path(c.homes[name])} 沒有找到 {_label(name)} 的紀錄檔。")
     if report.unpriced_models:
         models = "、".join(
@@ -872,27 +916,27 @@ def _notes(args: argparse.Namespace, c: Collected, report: Report) -> list[str]:
         notes.append(f"注意：以下模型在費率表找不到費率，金額沒有算進去（標「未定價」或 *）：{models}")
     if report.unknown_tiers:
         notes.append(_tier_note(report.unknown_tiers))
-    notes += _rates_age_notes(c)
+    notes += _rates_age_notes(c) + _missing_notes(found)
     if result.bad_lines:
         examples = "、".join(f"{p}（{n:,} 行）" for p, n in result.bad_line_files[:3])
         files = len(result.bad_line_files)
         notes.append(f"注意：略過 {result.bad_lines:,} 行無法解析的紀錄（{files:,} 個檔案，例如 {examples}）。")
+    if found.unreadable:
+        title = f"注意：{len(found.unreadable):,} 個資料夾列不出內容，裡面的紀錄沒有計入："
+        notes += _listed(title, found.unreadable)
     if result.file_errors:
-        notes.append(f"注意：{len(result.file_errors):,} 個檔案讀取失敗或不完整（讀得到的部分已計入）：")
-        notes.extend(f"  {p}：{e}" for p, e in result.file_errors[:MAX_LISTED])
-        if len(result.file_errors) > MAX_LISTED:
-            notes.append(f"  …另有 {len(result.file_errors) - MAX_LISTED:,} 個（--format json 可看完整清單）")
+        title = f"注意：{len(result.file_errors):,} 個檔案讀取失敗或不完整（讀得到的部分已計入）："
+        notes += _listed(title, result.file_errors)
     if result.unrecognized:
         examples = "、".join(result.unrecognized[:3])
         notes.append(
-            f"注意：{len(result.unrecognized):,} 個檔案認不出格式，沒有計入（例如 {examples}）。"
-            "可用 --adapter 指定格式，tokencost formats 看支援哪些格式。"
+            f"注意：{len(result.unrecognized):,} 個檔案{UNRECOGNIZED}，沒有計入（例如 {examples}）。"
+            + ("可用 --adapter 指定格式，tokencost formats 看支援哪些格式。" if getattr(args, "input", None) else "")
         )
     if found.skipped_zst:
         notes.append(
             f"注意：略過 {len(found.skipped_zst):,} 個壓縮紀錄（.zst），因為找不到 zstd 解壓方式"
-            f"（環境變數 {BACKEND_ENV}={os.environ.get(BACKEND_ENV, '') or '未設定'}）。"
-            "改用 Python 3.14 以上、pip install zstandard，或安裝 zstd 命令列工具即可一併統計。"
+            f"（環境變數 {BACKEND_ENV}={os.environ.get(BACKEND_ENV, '') or '未設定'}）。要一併統計：{HOW_TO_ENABLE}。"
         )
     if found.shadowed:
         notes.append(f"同一份紀錄有 {len(found.shadowed):,} 個重複副本（例如 .jsonl 與 .jsonl.zst），只算一次。")
@@ -910,7 +954,7 @@ def _scan_meta(c: Collected) -> dict[str, Any]:
         "unmetered_compactions": result.unmetered,
         "bad_lines": result.bad_lines,
         "bad_line_files": [{"path": p, "bad_lines": n} for p, n in result.bad_line_files],
-        "file_errors": [{"path": p, "error": e} for p, e in result.file_errors],
+        "file_errors": [{"path": p, "error": e} for p, e in [*found.unreadable, *result.file_errors]],
         "unrecognized_files": result.unrecognized,
         "skipped_zst": found.skipped_zst,
         "shadowed_copies": found.shadowed,
@@ -984,16 +1028,18 @@ def _check_gate(gate: Gate | None, describe: Callable[[float], str], quiet: bool
     if gate is None:
         return EXIT_OK
     limit = describe(gate.limit)
-    actual = "無法計算" if gate.actual is None else describe(gate.actual)
+    actual = "" if gate.actual is None else describe(gate.actual)
     if gate.status == PASS:
         if not quiet:
             print(f"上限檢查：通過（{actual}，上限 {limit}）", file=sys.stderr)
     elif gate.status == EXCEEDED:
         print(f"上限檢查：超過（{actual}，上限 {limit}）", file=sys.stderr)
+    elif gate.actual is None:  # 只有 compare 會發生；加上 --allow-incomplete 也算不出來，不要那樣建議
+        reasons = f"。另外，資料不完整：{'；'.join(gate.problems)}" if gate.problems else ""
+        print(f"上限檢查：無法判定（A 的金額是 0，算不出增減百分比；上限 {limit}）{reasons}。", file=sys.stderr)
     else:
-        reasons = "；".join(gate.problems) or "沒有可以比較的金額"
         print(
-            f"上限檢查：無法判定（{actual}，上限 {limit}）。資料不完整，實際金額可能更高：{reasons}。"
+            f"上限檢查：無法判定（{actual}，上限 {limit}）。資料不完整，實際金額可能更高：{'；'.join(gate.problems)}。"
             "確定可以接受時加上 --allow-incomplete。",
             file=sys.stderr,
         )
@@ -1125,15 +1171,17 @@ def _side_notes(
     notes = [f"{side}（{label}）：掃描 {r.files_scanned:,} 個檔案、{len(r.usages):,} 次請求，耗時 {c.elapsed:.1f} 秒。"]
     if r.bad_lines:
         notes.append(f"注意：{side} 略過 {r.bad_lines:,} 行無法解析的紀錄。")
+    if c.found.unreadable:
+        notes.append(f"注意：{side} 有 {len(c.found.unreadable):,} 個資料夾列不出內容，裡面的紀錄沒有計入。")
     if r.file_errors:
         notes.append(f"注意：{side} 有 {len(r.file_errors):,} 個檔案讀取失敗或不完整（讀得到的部分已計入）。")
     if r.unrecognized:
-        notes.append(f"注意：{side} 有 {len(r.unrecognized):,} 個檔案認不出格式，沒有計入。")
+        notes.append(f"注意：{side} 有 {len(r.unrecognized):,} 個檔案{UNRECOGNIZED}，沒有計入。")
     if c.found.skipped_zst:
         notes.append(f"注意：{side} 略過 {len(c.found.skipped_zst):,} 個壓縮紀錄（.zst），因為找不到 zstd 解壓方式。")
     if unpriced:
         notes.append(f"注意：{side} 有 {sum(unpriced.values()):,} 次請求的模型沒有費率：{'、'.join(sorted(unpriced))}")
-    general = ([_tier_note(unknown)] if unknown else []) + _coverage_notes(c)
+    general = ([_tier_note(unknown)] if unknown else []) + _coverage_notes(c) + _missing_notes(c.found)
     return notes + [f"注意：{side}：{n.removeprefix('注意：')}" for n in general]
 
 
@@ -1288,13 +1336,6 @@ def cmd_audit(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------- watch
 
 
-def _mtime(path: str) -> float:
-    try:
-        return os.path.getmtime(path)
-    except OSError:
-        return 0.0
-
-
 def cmd_watch(args: argparse.Namespace) -> int:
     if args.format == "json" and not args.once:
         raise CliError("watch 的 --format json 要和 --once 一起使用")
@@ -1315,12 +1356,26 @@ def cmd_watch(args: argparse.Namespace) -> int:
     def snapshot(clock_now: float) -> WindowStatus:
         now = fixed_now if fixed_now is not None else clock_now
         try:
-            found, _, _ = _discover(args, inputs, can_zst)
+            found, homes, _ = _discover(args, inputs, can_zst)
         except CliError as e:  # 開始時還在的資料夾不見了（例如網路磁碟斷線）：交給迴圈決定要不要重試
             raise OSError(str(e)) from None
-        # 最後修改時間早於回溯範圍的檔案不可能有視窗內的紀錄，不用解析
-        recent = [f for f in found.files if _mtime(f.path) >= now - lookback - 60]
-        result = scan(recent, args.jobs, cache, persist=False)
+        # 一個紀錄檔都沒有（例如排程用錯帳號）：不能當作沒花錢
+        some = found.files or found.skipped_zst or found.unreadable
+        lost = [] if some else [str(_no_logs(args, inputs, homes)).rstrip("。")]
+        # 最後修改時間早於回溯範圍的檔案不可能有視窗內的紀錄，不用解析；讀不到修改時間的照樣掃描，才會回報錯誤
+        since = now - lookback - 60
+        recent = {f for f in found.files if not _untouched(f.path, since)}
+        found.skipped_zst = [p for p in found.skipped_zst if not _untouched(p, since)]
+        result = scan([f for f in found.files if f in recent], args.jobs, cache, persist=False)
+        missing = result.missing_parents
+        # 分叉來源很久沒動：要一起讀，複製過來的歷史才不會算成現在的用量。Codex 的檔名含有 session id，只讀缺的那幾個
+        while more := {
+            f for f in found.files if f not in recent and any(s in Path(f.path).name for s in result.missing_parents)
+        }:
+            recent |= more
+            result = scan([f for f in found.files if f in recent], args.jobs, cache, persist=False)
+            _forgive_old_files(result, since)
+        missing = missing & result.missing_parents
         status = compute_status(
             result.usages,
             rates,
@@ -1333,8 +1388,16 @@ def cmd_watch(args: argparse.Namespace) -> int:
             utc_offset=args.utc_offset,
             currency_factor=factor,
         )
-        if result.file_errors:
-            status.notes.append(f"注意：{len(result.file_errors):,} 個檔案讀取失敗或不完整（讀得到的部分已計入）。")
+        status.allow_incomplete = args.allow_incomplete
+        status.problems = lost + data_problems(result, found, status.unpriced, status.unknown_tiers)
+        # 沒有費率的請求，畫面本來就會提醒（標 *），這裡不重複
+        status.notes += [f"注意：{p}。" for p in lost + data_problems(result, found, {}, status.unknown_tiers)]
+        if not lost:
+            status.notes += _missing_notes(found)
+        if missing:
+            status.notes.append(
+                f"注意：{len(missing):,} 個分叉來源的工作階段找不到，複製過來的舊用量可能算進這個視窗，金額可能偏高。"
+            )
         return status
 
     live = not args.once
@@ -1353,8 +1416,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
         alert = Alerter(lambda status: run_alert(args.on_alert, alert_environment(status, currency)))
     try:
         return run_watch(snapshot, render, interval=args.interval, once=args.once, clear=ansi, alert=alert)
-    except OSError as e:  # 只有 --once 會走到這裡
-        raise CliError(f"讀不到紀錄：{e}", EXIT_FAILURE) from None
+    except OSError as e:
+        if _reader_closed(e):
+            raise
+        raise CliError(f"讀不到紀錄：{e}", EXIT_FAILURE) from None  # 只有 --once 會走到這裡
     finally:
         cache.save()
 
@@ -1530,7 +1595,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             if c.advice:
                 print(f"       → {c.advice}")
         print()
-        print("有錯誤要先處理，否則金額會不準或無法統計。" if failed else "可以正常統計。")
+        warnings = sum(c.status == WARN for c in checks)
+        if failed:
+            print("有錯誤要先處理，否則金額會不準或無法統計。")
+        elif warnings:
+            print(f"可以統計，但有 {warnings} 項注意，請看上面的說明。")
+        else:
+            print("可以正常統計。")
     return EXIT_FAILURE if failed else EXIT_OK
 
 
@@ -1573,33 +1644,51 @@ def _setup_streams() -> None:
 
 
 def _with_default_command(argv: Sequence[str]) -> list[str]:
-    args = list(argv)
+    args: list[str] = []
+    for arg in argv:
+        if args and args[-1] == "--utc-offset" and re.match(r"-\d", arg):
+            args[-1] += f"={arg}"  # argparse 會把 -05:00 當成另一個參數，合併成等號的寫法
+        else:
+            args.append(arg)
     if not args or (args[0] not in COMMANDS and args[0] not in ("-h", "--help", "--version")):
         args.insert(0, "report")
     return args
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    _setup_streams()
-    args_list = _with_default_command(sys.argv[1:] if argv is None else argv)
+def _reader_closed(e: Exception) -> bool:
+    """讀的那一端先關了，例如 tokencost | head。Windows 丟出的是 EINVAL，不是 BrokenPipeError。"""
+    return isinstance(e, BrokenPipeError) or (
+        os.name == "nt" and isinstance(e, OSError) and e.errno == errno.EINVAL and e.filename is None
+    )
+
+
+def _run(argv: Sequence[str]) -> int:
     try:
-        args = build_parser().parse_args(args_list)
+        args = build_parser().parse_args(_with_default_command(argv))
         args.redactor = Redactor() if getattr(args, "redact", False) else None
         handler: Callable[[argparse.Namespace], int] = args.handler
         return handler(args)
     except SystemExit as e:  # argparse 的 --help、--version 與參數錯誤
         return e.code if isinstance(e.code, int) else (EXIT_OK if e.code is None else EXIT_USAGE)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    _setup_streams()
+    try:
+        code = _run(sys.argv[1:] if argv is None else argv)
+        sys.stdout.flush()  # 寫不出去的話在這裡處理，不要等到 Python 結束時才顯示錯誤
+        return code
     except CliError as e:
         print(f"tokencost: 錯誤：{e}", file=sys.stderr)
         return e.code
     except KeyboardInterrupt:
         print("\ntokencost: 已中斷", file=sys.stderr)
         return EXIT_INTERRUPTED
-    except BrokenPipeError:  # 例如 tokencost | head：讀的那一端先關了，不是錯誤訊息要處理的事
-        with contextlib.suppress(OSError, ValueError):
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return EXIT_FAILURE
     except Exception as e:
+        if _reader_closed(e):  # 不是錯誤訊息要處理的事
+            with contextlib.suppress(OSError, ValueError):
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            return EXIT_FAILURE
         if os.environ.get(DEBUG_ENV):
             raise
         print(
